@@ -13,7 +13,9 @@ from typing import Any
 
 from app.models import (
     BookingRecord,
+    ChatLogEntry,
     ConversationTurn,
+    IntegrationEventRecord,
     PlatformEvent,
     TelemetryEvent,
     utc_now_iso,
@@ -83,6 +85,49 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_events_name
     ON telemetry_events(event_name, created_at);
+
+CREATE TABLE IF NOT EXISTS integration_events (
+    idempotency_key TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    booking_id TEXT,
+    customer_phone_masked TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    thank_you_sent INTEGER NOT NULL DEFAULT 0,
+    outbound_event_id TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_integration_events_booking
+    ON integration_events(booking_id, created_at);
+
+CREATE TABLE IF NOT EXISTS thank_you_deliveries (
+    dedup_key TEXT PRIMARY KEY,
+    booking_id TEXT,
+    event_id TEXT NOT NULL,
+    outbound_event_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_logs (
+    log_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    role TEXT NOT NULL,
+    sender_masked TEXT NOT NULL,
+    message_type TEXT NOT NULL,
+    content TEXT NOT NULL,
+    intent TEXT,
+    correlation_id TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_logs_session
+    ON chat_logs(session_id, created_at);
 """
 
 
@@ -127,6 +172,36 @@ class SQLiteStateStore:
             with self._connect() as conn:
                 row = conn.execute("SELECT 1 AS ok").fetchone()
                 return bool(row and row["ok"] == 1)
+
+    def inspect_health(self) -> dict[str, Any]:
+        """Return SQLite journal mode and row counts across operational tables."""
+        tables = (
+            "processed_messages",
+            "conversation_sessions",
+            "conversation_turns",
+            "booking_idempotency",
+            "integration_events",
+            "thank_you_deliveries",
+            "platform_events",
+            "telemetry_events",
+            "chat_logs",
+        )
+        with self._lock:
+            if not self._initialized:
+                self.initialize()
+            with self._connect() as conn:
+                jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
+                journal_mode = str(jm_row[0]) if jm_row else "unknown"
+                counts: dict[str, int] = {}
+                for tbl in tables:
+                    row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
+                    counts[tbl] = int(row["cnt"]) if row else 0
+        return {
+            "ok": True,
+            "db_path": str(self.db_path),
+            "journal_mode": journal_mode,
+            "table_counts": counts,
+        }
 
     # --- Webhook / Message Deduplication ---
 
@@ -440,6 +515,253 @@ class SQLiteStateStore:
                 status=row["status"],
                 duration_ms=row["duration_ms"],
                 attributes=json.loads(row["attributes_json"]),
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    # --- Authenticated Integration Events & Idempotent Thank-You Flow (§7.8) ---
+
+    def claim_integration_event(
+        self,
+        *,
+        idempotency_key: str,
+        event_id: str,
+        event_type: str,
+        source: str,
+        booking_id: str | None = None,
+        customer_phone_masked: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[bool, IntegrationEventRecord]:
+        """Atomically claim an integration event by idempotency_key.
+
+        Returns ``(True, record)`` on first sighting or ``(False, existing_record)`` on duplicate.
+        """
+        now = utc_now_iso()
+        clean_payload = payload or {}
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO integration_events
+                    (idempotency_key, event_id, event_type, source, booking_id,
+                     customer_phone_masked, status, thank_you_sent, outbound_event_id,
+                     payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    idempotency_key,
+                    event_id,
+                    event_type,
+                    source,
+                    booking_id,
+                    customer_phone_masked,
+                    "processing",
+                    0,
+                    None,
+                    json.dumps(clean_payload, sort_keys=True, default=str),
+                    now,
+                ),
+            )
+            claimed = cursor.rowcount == 1
+            row = conn.execute(
+                """
+                SELECT idempotency_key, event_id, event_type, source, booking_id,
+                       customer_phone_masked, status, thank_you_sent, outbound_event_id,
+                       payload_json, created_at
+                FROM integration_events
+                WHERE idempotency_key = ?
+                """,
+                (idempotency_key,),
+            ).fetchone()
+            assert row is not None
+            record = IntegrationEventRecord(
+                idempotency_key=row["idempotency_key"],
+                event_id=row["event_id"],
+                event_type=row["event_type"],
+                source=row["source"],
+                booking_id=row["booking_id"],
+                customer_phone_masked=row["customer_phone_masked"],
+                status=row["status"],
+                thank_you_sent=bool(row["thank_you_sent"]),
+                outbound_event_id=row["outbound_event_id"],
+                payload=json.loads(row["payload_json"]),
+                created_at=row["created_at"],
+            )
+            return claimed, record
+
+    def finalize_integration_event(
+        self,
+        idempotency_key: str,
+        *,
+        status: str,
+        thank_you_sent: bool = False,
+        outbound_event_id: str | None = None,
+        customer_phone_masked: str | None = None,
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            if customer_phone_masked is not None:
+                conn.execute(
+                    """
+                    UPDATE integration_events
+                    SET status = ?, thank_you_sent = ?, outbound_event_id = ?,
+                        customer_phone_masked = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (
+                        status,
+                        1 if thank_you_sent else 0,
+                        outbound_event_id,
+                        customer_phone_masked,
+                        idempotency_key,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE integration_events
+                    SET status = ?, thank_you_sent = ?, outbound_event_id = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (status, 1 if thank_you_sent else 0, outbound_event_id, idempotency_key),
+                )
+
+    def claim_thank_you_delivery(
+        self,
+        *,
+        dedup_key: str,
+        booking_id: str | None,
+        event_id: str,
+    ) -> bool:
+        """Atomically claim a one-time thank-you delivery per booking/key."""
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO thank_you_deliveries
+                    (dedup_key, booking_id, event_id, outbound_event_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (dedup_key, booking_id, event_id, None, utc_now_iso()),
+            )
+            return cursor.rowcount == 1
+
+    def update_thank_you_delivery(
+        self,
+        dedup_key: str,
+        *,
+        outbound_event_id: str | None,
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE thank_you_deliveries SET outbound_event_id = ? WHERE dedup_key = ?",
+                (outbound_event_id, dedup_key),
+            )
+
+    def release_thank_you_delivery(self, dedup_key: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM thank_you_deliveries WHERE dedup_key = ?",
+                (dedup_key,),
+            )
+
+    def list_integration_events(self, limit: int = 50) -> list[IntegrationEventRecord]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT idempotency_key, event_id, event_type, source, booking_id,
+                       customer_phone_masked, status, thank_you_sent, outbound_event_id,
+                       payload_json, created_at
+                FROM integration_events
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            IntegrationEventRecord(
+                idempotency_key=row["idempotency_key"],
+                event_id=row["event_id"],
+                event_type=row["event_type"],
+                source=row["source"],
+                booking_id=row["booking_id"],
+                customer_phone_masked=row["customer_phone_masked"],
+                status=row["status"],
+                thank_you_sent=bool(row["thank_you_sent"]),
+                outbound_event_id=row["outbound_event_id"],
+                payload=json.loads(row["payload_json"]),
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    # --- Separate Chat Logs (§9) ---
+
+    def record_chat_log(self, entry: ChatLogEntry) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_logs
+                    (log_id, session_id, channel, direction, role, sender_masked,
+                     message_type, content, intent, correlation_id, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.log_id,
+                    entry.session_id,
+                    entry.channel,
+                    entry.direction,
+                    entry.role,
+                    entry.sender_masked,
+                    entry.message_type,
+                    entry.content,
+                    entry.intent,
+                    entry.correlation_id,
+                    json.dumps(entry.metadata, sort_keys=True, default=str),
+                    entry.created_at,
+                ),
+            )
+
+    def list_chat_logs(
+        self,
+        *,
+        session_id: str | None = None,
+        channel: str | None = None,
+        limit: int = 50,
+    ) -> list[ChatLogEntry]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if channel:
+            clauses.append("channel = ?")
+            params.append(channel)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT log_id, session_id, channel, direction, role, sender_masked,
+                       message_type, content, intent, correlation_id, metadata_json, created_at
+                FROM chat_logs
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [
+            ChatLogEntry(
+                log_id=row["log_id"],
+                session_id=row["session_id"],
+                channel=row["channel"],
+                direction=row["direction"],
+                role=row["role"],
+                sender_masked=row["sender_masked"],
+                message_type=row["message_type"],
+                content=row["content"],
+                intent=row["intent"],
+                correlation_id=row["correlation_id"],
+                metadata=json.loads(row["metadata_json"]),
                 created_at=row["created_at"],
             )
             for row in rows

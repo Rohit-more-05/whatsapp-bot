@@ -45,16 +45,22 @@ if ($Mode -eq "offline") {
     $env:CHANNEL_MODE = "simulated"
     $env:PLATFORM_BOUNDARY_MODE = "dummy"
     $env:GOOGLE_SHEETS_SYNC_ENABLED = "false"
+    $env:ALLOW_LOCALHOST_ADMIN = "true"
     Write-Host "Starting Tek Tranzit Bot in OFFLINE simulated mode on http://127.0.0.1:$Port ..." -ForegroundColor Green
-    Write-Host "  Health: http://127.0.0.1:$Port/health"
-    Write-Host "  Ready : http://127.0.0.1:$Port/ready"
-    Write-Host "  Docs  : http://127.0.0.1:$Port/docs"
+    Write-Host "  Health     : http://127.0.0.1:$Port/health"
+    Write-Host "  Ready      : http://127.0.0.1:$Port/ready"
+    Write-Host "  Deep Health: http://127.0.0.1:$Port/health/deep (local loopback / X-Admin-Key)"
+    Write-Host "  Web Chat   : http://127.0.0.1:$Port/chat"
+    Write-Host "  Docs       : http://127.0.0.1:$Port/docs"
 }
 else {
     Write-Host "Starting Tek Tranzit Bot in LIVE WhatsApp + Gemini mode on http://127.0.0.1:$Port ..." -ForegroundColor Green
-    Write-Host "  Health : http://127.0.0.1:$Port/health"
-    Write-Host "  Ready  : http://127.0.0.1:$Port/ready"
-    Write-Host "  Webhook: http://127.0.0.1:$Port/webhook"
+    Write-Host "  Health     : http://127.0.0.1:$Port/health"
+    Write-Host "  Ready      : http://127.0.0.1:$Port/ready"
+    Write-Host "  Webhook    : http://127.0.0.1:$Port/webhook"
+    Write-Host "  Web Chat   : http://127.0.0.1:$Port/chat"
+    Write-Host "  Integration: http://127.0.0.1:$Port/integration/events"
+    Write-Host "  Note       : Private /api/v1/* and /health/deep routes are shielded (require X-Admin-Key)."
 }
 
 $NgrokProcess = $null

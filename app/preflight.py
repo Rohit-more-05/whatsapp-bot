@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from app.boundaries.scanner import scan_dummy_components
 from app.config import Settings, load_settings
 
 CheckStatus = Literal["pass", "warn", "fail"]
@@ -421,7 +422,84 @@ def run_preflight(
                     )
                 )
 
-    # 7. Port availability check
+        # Admin route shielding & integration auth readiness checks
+        if settings.effective_shield_admin_routes:
+            if settings.has_admin_api_key:
+                checks.append(
+                    PreflightCheck(
+                        name="admin_route_shielding",
+                        status="pass",
+                        message="Private administrative routes are shielded with ADMIN_API_KEY.",
+                    )
+                )
+            else:
+                checks.append(
+                    PreflightCheck(
+                        name="admin_route_shielding",
+                        status="warn",
+                        message=(
+                            "Private administrative routes are fail-closed shielded, but ADMIN_API_KEY "
+                            "is not set (all /api/v1/* and /health/deep requests will return 403)."
+                        ),
+                        remediation="Set ADMIN_API_KEY in .env to access shielded admin/diagnostic endpoints.",
+                    )
+                )
+        else:
+            checks.append(
+                PreflightCheck(
+                    name="admin_route_shielding",
+                    status="warn",
+                    message="SHIELD_ADMIN_ROUTES is disabled in live mode.",
+                    remediation="Set SHIELD_ADMIN_ROUTES=true and configure ADMIN_API_KEY before exposing via ngrok.",
+                )
+            )
+
+        if settings.has_integration_auth:
+            checks.append(
+                PreflightCheck(
+                    name="integration_auth",
+                    status="pass",
+                    message="POST /integration/events authentication credentials are configured.",
+                )
+            )
+        else:
+            checks.append(
+                PreflightCheck(
+                    name="integration_auth",
+                    status="warn",
+                    message="Neither INTEGRATION_API_KEY nor INTEGRATION_WEBHOOK_SECRET is set (POST /integration/events will fail closed).",
+                    remediation="Set INTEGRATION_API_KEY and/or INTEGRATION_WEBHOOK_SECRET in .env to enable authenticated integration events.",
+                )
+            )
+
+    # 7. Dummy component scanner check (§8)
+    scan_report = scan_dummy_components(mode="live" if resolved_mode == "live" else "dummy")
+    if scan_report.ok_for_current_mode:
+        checks.append(
+            PreflightCheck(
+                name="dummy_scanner",
+                status="pass",
+                message=(
+                    f"Scanned {scan_report.scanned_files} source files "
+                    f"(unregistered={scan_report.unregistered_count}, "
+                    f"live_violations={scan_report.live_violations_count})."
+                ),
+            )
+        )
+    else:
+        checks.append(
+            PreflightCheck(
+                name="dummy_scanner",
+                status="fail",
+                message=(
+                    f"Dummy scanner reported unregistered={scan_report.unregistered_count}, "
+                    f"live_violations={scan_report.live_violations_count} in {resolved_mode} mode."
+                ),
+                remediation="Run: python -m app.boundaries.scanner --strict-live to inspect findings.",
+            )
+        )
+
+    # 8. Port availability check
     if check_port:
         if is_port_free(settings.host, settings.port):
             checks.append(

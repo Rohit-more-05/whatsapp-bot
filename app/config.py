@@ -58,9 +58,34 @@ class Settings(BaseSettings):
     google_sheets_credentials_file: str = Field(default="")
     google_sheets_bookings_range: str = Field(default="bookings!A1")
 
-    # Telemetry
+    # Telemetry (§9)
     telemetry_enabled: bool = Field(default=True)
     telemetry_store_in_sqlite: bool = Field(default=True)
+    telemetry_write_jsonl: bool = Field(default=False)
+    telemetry_log_path: Path | None = Field(default=None)
+
+    # Separate Chat Logging (§9)
+    chat_logging_enabled: bool = Field(default=True)
+    chat_log_store_in_sqlite: bool = Field(default=True)
+    chat_log_path: Path | None = Field(default=None)
+    chat_log_redact_pii: bool = Field(default=True)
+
+    # Authenticated Integration Events (§7.8)
+    integration_api_key: SecretStr = Field(default=SecretStr(""))
+    integration_webhook_secret: SecretStr = Field(default=SecretStr(""))
+    integration_require_auth: bool = Field(default=True)
+
+    # Web Chat Identity Restrictions & Rate Limiting (§7.9)
+    chat_rate_limit_enabled: bool = Field(default=True)
+    chat_rate_limit_requests: int = Field(default=20, ge=1, le=10000)
+    chat_rate_limit_session_requests: int = Field(default=12, ge=1, le=10000)
+    chat_rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
+    trust_proxy_headers: bool = Field(default=False)
+
+    # Private Administrative Route Shielding
+    admin_api_key: SecretStr = Field(default=SecretStr(""))
+    shield_admin_routes: bool | None = Field(default=None)
+    allow_localhost_admin: bool = Field(default=False)
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -113,6 +138,36 @@ class Settings(BaseSettings):
     def has_sheets_configuration(self) -> bool:
         return bool(self.google_sheets_spreadsheet_id.strip())
 
+    @property
+    def has_integration_auth(self) -> bool:
+        return bool(
+            self.integration_api_key.get_secret_value().strip()
+            or self.integration_webhook_secret.get_secret_value().strip()
+        )
+
+    @property
+    def has_admin_api_key(self) -> bool:
+        return bool(self.admin_api_key.get_secret_value().strip())
+
+    @property
+    def effective_shield_admin_routes(self) -> bool:
+        """Shield private administrative routes in non-test environments or whenever configured."""
+        if self.shield_admin_routes is not None:
+            return self.shield_admin_routes
+        return self.app_env != "test" or self.has_admin_api_key
+
+    @property
+    def resolved_telemetry_log_path(self) -> Path:
+        if self.telemetry_log_path is not None:
+            return self.telemetry_log_path
+        return self.data_dir / "logs" / "telemetry.jsonl"
+
+    @property
+    def resolved_chat_log_path(self) -> Path:
+        if self.chat_log_path is not None:
+            return self.chat_log_path
+        return self.data_dir / "logs" / "chat_transcripts.jsonl"
+
     def redacted_summary(self) -> dict[str, Any]:
         """Return a safe, secret-free configuration summary for diagnostics and telemetry."""
         return {
@@ -135,6 +190,17 @@ class Settings(BaseSettings):
             "google_sheets_configured": self.has_sheets_configuration,
             "telemetry_enabled": self.telemetry_enabled,
             "telemetry_store_in_sqlite": self.telemetry_store_in_sqlite,
+            "telemetry_write_jsonl": self.telemetry_write_jsonl,
+            "chat_logging_enabled": self.chat_logging_enabled,
+            "chat_log_store_in_sqlite": self.chat_log_store_in_sqlite,
+            "chat_log_redact_pii": self.chat_log_redact_pii,
+            "integration_require_auth": self.integration_require_auth,
+            "chat_rate_limit_enabled": self.chat_rate_limit_enabled,
+            "chat_rate_limit_requests": self.chat_rate_limit_requests,
+            "chat_rate_limit_session_requests": self.chat_rate_limit_session_requests,
+            "chat_rate_limit_window_seconds": self.chat_rate_limit_window_seconds,
+            "admin_routes_shielded": self.effective_shield_admin_routes,
+            "allow_localhost_admin": self.allow_localhost_admin,
             "credentials_present": {
                 "wa_token": bool(self.wa_token.get_secret_value().strip()),
                 "wa_phone_number_id": bool(self.wa_phone_number_id.strip()),
@@ -142,6 +208,11 @@ class Settings(BaseSettings):
                 "wa_app_secret": bool(self.wa_app_secret.get_secret_value().strip()),
                 "gemini_api_key": bool(self.gemini_api_key.get_secret_value().strip()),
                 "ngrok_authtoken": bool(self.ngrok_authtoken.get_secret_value().strip()),
+                "integration_api_key": bool(self.integration_api_key.get_secret_value().strip()),
+                "integration_webhook_secret": bool(
+                    self.integration_webhook_secret.get_secret_value().strip()
+                ),
+                "admin_api_key": self.has_admin_api_key,
             },
         }
 

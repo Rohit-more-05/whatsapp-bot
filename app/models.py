@@ -205,4 +205,37 @@ class TelemetryEvent(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class IntegrationEventRecord(BaseModel):
+    """Persisted record of an authenticated inbound integration event."""
+
+    idempotency_key: str
+    event_id: str
+    event_type: str
+    source: str = "website"
+    booking_id: str | None = None
+    customer_phone_masked: str = ""
+    status: str = "processed"
+    thank_you_sent: bool = False
+    outbound_event_id: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ChatLogEntry(BaseModel):
+    """Structured chat transcript record stored separately from operational telemetry."""
+
+    log_id: str
+    session_id: str
+    channel: str
+    direction: str
+    role: str
+    sender_masked: str
+    message_type: str = "text"
+    content: str
+    intent: str | None = None
+    correlation_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 BookingWriteResult.model_rebuild()

@@ -25,24 +25,30 @@ The bot integrates four layers behind strict offline/live platform boundaries so
 ```text
 tek-tranzit-bot/
 ├── app/
-│   ├── boundaries/          # Platform boundaries (dummy offline vs live guards)
+│   ├── boundaries/          # Platform boundaries, DummyRegistry, and static/runtime dummy scanner (§8)
 │   ├── channels/            # Meta webhook receiver, Graph API v25.0 sender, SimulatedChannel, fixture demo
 │   ├── data/                # CSVDataStore, auto-seeding, optional Google Sheets sync
 │   ├── engine/              # GeminiBookingFAQEngine, google-genai client, FakeGeminiModel, tool declarations
-│   ├── state/               # SQLiteStateStore (dedup, idempotency, sessions, turns, telemetry)
+│   ├── state/               # SQLiteStateStore (dedup, idempotency, integration_events, chat_logs, telemetry)
+│   ├── chat_logger.py       # Separate PII-redacted chat transcript logger isolated from telemetry (§9)
 │   ├── config.py            # Typed pydantic-settings configuration & secret redaction
-│   ├── container.py         # Dependency container wiring receiver, engine, storage, and sender
-│   ├── main.py              # FastAPI app factory, routes, telemetry middleware
+│   ├── container.py         # Dependency container wiring receiver, engine, storage, sender, integration, web chat
+│   ├── integration.py       # Authenticated POST /integration/events & idempotent thank-you flow (§7.8)
+│   ├── main.py              # FastAPI app factory, admin shielding middleware, public/admin routes, deep health
 │   ├── models.py            # Domain Pydantic models
-│   ├── preflight.py         # Secret-safe Windows startup preflight checks
-│   ├── telemetry.py         # Redacted structured telemetry & phone masking
-│   └── tunnel.py            # Secret-safe ngrok tunnel helper & dry-run planner
+│   ├── preflight.py         # Secret-safe Windows startup preflight checks (incl. dummy scanner & security)
+│   ├── security.py          # Admin route shielding, integration auth (API key/HMAC), sliding-window rate limiter
+│   ├── telemetry.py         # Runtime-toggleable redacted structured telemetry & phone masking (§9)
+│   ├── telemetry_runner.py  # Telemetry summary, privacy audit, JSONL export & toggle self-check runner (§9)
+│   ├── tunnel.py            # Secret-safe ngrok tunnel helper & dry-run planner
+│   └── web_chat.py          # Public POST /chat handler with strict web identity restrictions (§7.9)
 ├── data/                    # Seeded CSV files (fares.csv, drivers.csv, faq.csv, bookings.csv)
 ├── docs/
 │   └── ACCEPTANCE_AND_LIVE_CHECKLIST.md
 ├── scripts/
 │   ├── preflight.ps1                # PowerShell wrapper for app.preflight
-│   ├── run_offline_tests.ps1        # 5-step offline acceptance & verification runner
+│   ├── run_offline_tests.ps1        # 7-step offline acceptance & verification runner
+│   ├── run_telemetry.py             # CLI wrapper for telemetry summary/export/toggle verification (§9)
 │   ├── simulate_local.py            # Scripted E2E offline simulation & interactive CLI chat REPL
 │   ├── start_bot.ps1                # Windows-first FastAPI (+ optional ngrok) startup script
 │   ├── start_ngrok.py               # Standalone ngrok HTTPS tunnel starter & dry-run verifier
@@ -143,8 +149,22 @@ Copy-Item .env.example .env
 | `GOOGLE_SHEETS_SPREADSHEET_ID` | *(empty)* | No | If sync enabled | Target Google Spreadsheet ID |
 | `GOOGLE_SHEETS_CREDENTIALS_FILE` | *(empty)* | No | If sync enabled | Path to Google service account JSON file |
 | `GOOGLE_SHEETS_BOOKINGS_RANGE` | `bookings!A1` | No | If sync enabled | Target A1 range for appended booking rows |
-| `TELEMETRY_ENABLED` | `true` | No | No | Enable redacted structured telemetry |
+| `TELEMETRY_ENABLED` | `true` | No | No | Enable/disable redacted structured telemetry (also toggleable at runtime) |
 | `TELEMETRY_STORE_IN_SQLITE` | `true` | No | No | Persist telemetry events to SQLite |
+| `TELEMETRY_WRITE_JSONL` | `false` | No | Optional | Also mirror telemetry events to `TELEMETRY_LOG_PATH` (`data/logs/telemetry.jsonl`) |
+| `CHAT_LOGGING_ENABLED` | `true` | No | No | Enable separate chat transcript logging isolated from telemetry |
+| `CHAT_LOG_STORE_IN_SQLITE` | `true` | No | No | Persist chat transcripts in dedicated `chat_logs` SQLite table |
+| `CHAT_LOG_REDACT_PII` | `true` | No | No | Redact inline phone numbers and secrets from logged chat text |
+| `INTEGRATION_REQUIRE_AUTH` | `true` | No | Yes | Enforce fail-closed authentication on `POST /integration/events` |
+| `INTEGRATION_API_KEY` | *(empty)* | No | Optional | Shared API key (`Authorization: Bearer` or `X-Integration-Key`) for `/integration/events` |
+| `INTEGRATION_WEBHOOK_SECRET` | *(empty)* | No | Optional | HMAC-SHA256 secret (`X-Integration-Signature`) for `/integration/events` |
+| `CHAT_RATE_LIMIT_ENABLED` | `true` | No | Yes | Enable sliding-window rate limiting on public `POST /chat` |
+| `CHAT_RATE_LIMIT_REQUESTS` | `20` | No | No | Max `POST /chat` requests per client IP per window |
+| `CHAT_RATE_LIMIT_SESSION_REQUESTS` | `12` | No | No | Max `POST /chat` requests per web `session_id` per window |
+| `CHAT_RATE_LIMIT_WINDOW_SECONDS` | `60` | No | No | Sliding window duration in seconds for `POST /chat` |
+| `ADMIN_API_KEY` | *(empty)* | No | Recommended | Shared admin key (`X-Admin-Key` or Bearer) to unlock shielded `/api/v1/*` and `/health/deep` |
+| `SHIELD_ADMIN_ROUTES` | *(auto)* | No | `true` | Shield private admin/diagnostic routes (auto-enabled outside `APP_ENV=test`) |
+| `ALLOW_LOCALHOST_ADMIN` | `false` | Optional | `false` | Dev-only direct loopback bypass (still blocks proxied/ngrok requests) |
 
 ---
 
@@ -154,7 +174,7 @@ All offline commands use isolated temporary storage and `--no-env-file` / `env_f
 
 ### 1. One-Command Full Offline Acceptance Suite
 
-Runs all 5 offline checks sequentially (preflight, full pytest suite, webhook fixture verifier, full-stack E2E simulation covering FAQ / fare / unavailable drivers / confirmation / duplicate delivery / cancellation, and ngrok dry-run):
+Runs all 7 offline checks sequentially (preflight, full pytest suite, webhook fixture verifier, full-stack E2E simulation covering FAQ / fare / unavailable drivers / confirmation / duplicate delivery / cancellation, dummy registry/scanner check, telemetry toggle/separate chat logging runner, and ngrok dry-run):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\run_offline_tests.ps1
@@ -166,7 +186,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_offline_tests.ps1
 # Secret-safe offline startup preflight (no .env read)
 powershell -ExecutionPolicy Bypass -File .\scripts\preflight.ps1 -Mode offline -NoEnvFile -SkipPortCheck -Port 8000
 
-# Full unit + integration + E2E pytest suite
+# Full unit + integration + E2E + security regression pytest suite
 python -m pytest -v
 
 # Offline Meta webhook fixture & Graph API v25.0 mock transport verification
@@ -180,6 +200,12 @@ python scripts\simulate_local.py --scripted
 
 # Interactive local chat simulator (offline SimulatedChannel REPL)
 python scripts\simulate_local.py --interactive
+
+# Dummy registry & codebase scanner (§8)
+python -m app.boundaries.scanner --mode dummy --json
+
+# Telemetry toggle & separate chat logging runner verification (§9)
+python scripts\run_telemetry.py --verify-toggle
 
 # ngrok startup dry-run plan (no .env read, no live tunnel opened)
 python scripts\start_ngrok.py --dry-run --no-env-file --port 8000
@@ -294,12 +320,27 @@ See [docs/ACCEPTANCE_AND_LIVE_CHECKLIST.md](docs/ACCEPTANCE_AND_LIVE_CHECKLIST.m
 
 ## API & Diagnostics Endpoints
 
+### Public / Authenticated External Entry Points (Preserved When Admin Routes Are Shielded)
+
+| Method & Path | Auth / Protection | Purpose |
+| --- | --- | --- |
+| `GET /health` | Public (redacted) | Runtime health, SQLite ping, CSV counts, active boundary & handler mode |
+| `GET /ready` | Public (redacted) | Readiness probe (`200` when SQLite + all 4 CSV files are ready, `503` otherwise) |
+| `GET /webhook` | Meta `WA_VERIFY_TOKEN` | Meta WhatsApp webhook subscription verification (`hub.mode`, `hub.verify_token`, `hub.challenge`) |
+| `POST /webhook` | `X-Hub-Signature-256` | Meta WhatsApp inbound message & delivery status webhook |
+| `POST /chat` | Web identity restrictions + sliding-window rate limits (§7.9) | Public website chat endpoint (FAQ, fares, driver availability; blocks spoofed identities & unverified booking mutations/lookups; returns `429` + `Retry-After` on rate-limit excess) |
+| `POST /integration/events` | Fail-closed `INTEGRATION_API_KEY` / `X-Integration-Signature` (§7.8) | Authenticated inbound integration event contract with idempotent thank-you delivery and booking completion |
+
+### Private Administrative & Operational Routes (Shielded via `X-Admin-Key` / Bearer `ADMIN_API_KEY`)
+
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /health` | Redacted runtime health, SQLite ping, CSV counts, active boundary & handler mode |
-| `GET /ready` | Readiness probe (`200` when SQLite + all 4 CSV files are ready, `503` otherwise) |
-| `GET /webhook` | Meta WhatsApp webhook subscription verification (`hub.mode`, `hub.verify_token`, `hub.challenge`) |
-| `POST /webhook` | Meta WhatsApp inbound message & delivery status webhook (`X-Hub-Signature-256` validated) |
+| `GET /health/deep` | Deep operational health probe: SQLite WAL + table counts, CSV store + available drivers, dummy registry & scanner summary, telemetry & chat-log status (§8) |
+| `GET /api/v1/diagnostics/dummies` (`GET /api/v1/dummies`) | Full runtime dummy registry and static codebase dummy scan report (§8) |
+| `GET /api/v1/telemetry/status` | Runtime telemetry status, latency percentiles, and privacy audit summary (§9) |
+| `POST /api/v1/telemetry/toggle` | Runtime toggle (`{"enabled": true|false, "reason": "..."}`) for telemetry (§9) |
+| `GET /api/v1/diagnostics/chat-logs` | Inspect separate PII-redacted chat transcripts isolated from telemetry (§9) |
+| `POST /api/v1/chat-logging/toggle` | Independently toggle separate chat logging on/off (§9) |
 | `GET /api/v1/fares` | List all fare cards (`Mini`, `Sedan`, `SUV`) |
 | `POST /api/v1/fares/quote` | Calculate fare estimate for a vehicle category, distance, optional duration/night surcharge |
 | `GET /api/v1/drivers` | List/filter drivers by `vehicle_type`, `status`, and `zone` |

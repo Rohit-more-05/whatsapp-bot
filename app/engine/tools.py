@@ -297,6 +297,7 @@ class TekTranzitToolContext:
     customer_id: str
     customer_name: str
     message_id: str | None = None
+    identity_verified: bool = True
     correlation_id: str | None = None
     booking: BookingRecord | None = None
     booking_created: bool = False
@@ -724,6 +725,16 @@ class TekTranzitToolbox:
     def _confirm_and_create_booking(
         self, args: dict[str, Any], ctx: TekTranzitToolContext
     ) -> dict[str, Any]:
+        if not ctx.identity_verified:
+            ctx.confirmation_blocked = True
+            return {
+                "ok": False,
+                "error": "web_identity_restricted",
+                "message": (
+                    "Booking confirmation requires a verified WhatsApp identity. "
+                    "Please continue on WhatsApp from your registered phone number."
+                ),
+            }
         customer_confirmed = _to_bool(args.get("customer_confirmed"), default=False)
 
         current_state = self._state_store.get_session_state(ctx.session_id)
@@ -866,6 +877,15 @@ class TekTranzitToolbox:
     def _get_booking_status(
         self, args: dict[str, Any], ctx: TekTranzitToolContext
     ) -> dict[str, Any]:
+        if not ctx.identity_verified:
+            return {
+                "ok": False,
+                "error": "web_identity_restricted",
+                "message": (
+                    "Looking up existing bookings requires a verified WhatsApp identity. "
+                    "Please message us on WhatsApp from your registered phone number."
+                ),
+            }
         booking = self._resolve_customer_booking(
             booking_id=args.get("booking_id"),
             ctx=ctx,
@@ -882,6 +902,15 @@ class TekTranzitToolbox:
         }
 
     def _cancel_booking(self, args: dict[str, Any], ctx: TekTranzitToolContext) -> dict[str, Any]:
+        if not ctx.identity_verified:
+            return {
+                "ok": False,
+                "error": "web_identity_restricted",
+                "message": (
+                    "Cancelling an existing booking requires a verified WhatsApp identity. "
+                    "Please message us on WhatsApp from your registered phone number."
+                ),
+            }
         booking = self._resolve_customer_booking(
             booking_id=args.get("booking_id"),
             ctx=ctx,

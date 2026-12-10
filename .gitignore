@@ -30,6 +30,8 @@ data/*.db-shm
 data/bookings.csv.tmp
 *.lock
 logs/
+data/logs/
+*.jsonl
 
 # Google service account keys
 *service-account*.json

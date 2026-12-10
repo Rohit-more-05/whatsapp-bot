@@ -19,8 +19,13 @@ All components are wired in `app/container.py` and `app/main.py` and verified of
 | **Explicit Confirmation & Single Persistence** | `update_trip_details` -> `confirm_and_create_booking` -> `CSVDataStore.create_booking` + `SQLiteStateStore` + `SheetsSyncService` + `WhatsAppCloudAPISender` | Refuses premature booking before explicit confirmation; on `confirm_booking`, persists 1 row to `bookings.csv`, assigns driver in `drivers.csv`, syncs optional Sheets double, and dispatches Graph API `v25.0` confirmation card | Verified Offline |
 | **Duplicate Delivery & Retry Idempotency** | `SQLiteStateStore.mark_message_processed` + `booking_idempotency` | (1) Replaying exact `message_id` returns `reason="duplicate_only"`, `replies_sent=0`, `0` extra Graph calls; (2) Repeat confirmation intent on a new `message_id` deduplicates via `booking_idempotency`; (3) Dedup + bookings + conversation memory persist across full app restart | Verified Offline |
 | **Cancellation & Driver Release** | `cancel_booking` -> `CSVDataStore.cancel_booking` | Marks booking `cancelled` and releases assigned driver back to `available` | Verified Offline |
-| **Secret Safety & Phone Masking** | `Settings.redacted_summary`, `TelemetryRecorder`, `app/preflight.py`, `app/tunnel.py` | Verified zero secret leakage in `/health`, `/ready`, preflight output, ngrok dry-run/active plans, and SQLite telemetry; phone numbers masked to last 4 digits | Verified Offline |
-| **Windows Preflight & ngrok Helper** | `app/preflight.py`, `app/tunnel.py`, `scripts/preflight.ps1`, `scripts/start_ngrok.py`, `scripts/start_bot.ps1` | Offline preflight passes, live preflight validates missing vs present creds without leaking secrets, ngrok dry-run & fake-provider lifecycle verified | Verified Offline |
+| **Secret Safety & Phone Masking** | `Settings.redacted_summary`, `TelemetryRecorder`, `app/preflight.py`, `app/tunnel.py` | Verified zero secret leakage in `/health`, `/ready`, `/health/deep`, preflight output, ngrok dry-run/active plans, and SQLite telemetry; phone numbers masked to last 4 digits | Verified Offline |
+| **Authenticated Integration Events & Idempotent Thank-You (§7.8)** | `POST /integration/events` -> `verify_integration_request` -> `IntegrationEventService` -> `SQLiteStateStore` (`integration_events`, `thank_you_deliveries`) | Fail-closed auth (`INTEGRATION_API_KEY` + `X-Integration-Signature` HMAC-SHA256); `booking.completed` completes ride, releases driver, sends 1 thank-you message (SimulatedChannel & mock Graph API v25.0); replay of `event_id` or repeat `booking_id` deduplicates across restarts (`test_integration_events.py`) | Verified Offline |
+| **Public Web Chat Identity Restrictions & Rate Limits (§7.9)** | `POST /chat` -> `WebChatRequest` -> `SlidingWindowRateLimiter` -> `WebChatService` -> `TekTranzitToolbox` | Allows FAQ, fares, availability; rejects spoofed `channel`/`customer_id`/`customer_phone`/`identity_verified`/non-web `session_id` with `403`; blocks unverified booking confirm/status/cancel even against prompt injection; enforces per-session and per-IP `429` + `Retry-After` (`test_web_chat_and_shielding.py`) | Verified Offline |
+| **Private Admin Route Shielding** | `telemetry_and_security_middleware` -> `verify_admin_request` | Preserves `/health`, `/ready`, `/webhook`, `/chat`, and `/integration/events`; shields `/api/v1/*`, `/health/deep`, `/docs`, `/openapi.json` via `X-Admin-Key` / Bearer `ADMIN_API_KEY` and blocks proxied/ngrok admin access (`test_web_chat_and_shielding.py`) | Verified Offline |
+| **Dummy Registry, Codebase Scanner & Deep Health (§8)** | `DummyRegistry`, `scan_dummy_components`, `GET /health/deep`, `GET /api/v1/diagnostics/dummies` | Tracks all 5 external boundaries, verifies `0` unregistered dummies and `0` live violations in clean repo, detects synthetic unregistered stubs/markers/violations, reports full SQLite WAL + CSV + subsystem deep health (`test_dummy_registry_scanner_health_telemetry.py`) | Verified Offline |
+| **Telemetry Toggle/Runner & Separate Chat Logging (§9)** | `TelemetryRecorder.set_enabled`, `app/telemetry_runner.py`, `scripts/run_telemetry.py`, `ChatLogger` (`chat_logs` + JSONL) | Runtime telemetry toggle drops events while disabled without stopping separate PII-redacted chat logging (and vice versa); runner summarizes latencies, audits privacy, exports JSONL, and passes `--verify-toggle` (`test_dummy_registry_scanner_health_telemetry.py`) | Verified Offline |
+| **Windows Preflight & ngrok Helper** | `app/preflight.py`, `app/tunnel.py`, `scripts/preflight.ps1`, `scripts/start_ngrok.py`, `scripts/start_bot.ps1` | Offline preflight passes (including dummy scanner), live preflight validates missing vs present creds and security warnings without leaking secrets, ngrok dry-run & fake-provider lifecycle verified | Verified Offline |
 
 ---
 
@@ -49,10 +54,16 @@ python scripts\verify_webhook_offline.py
 # 4. Full-stack scripted E2E offline simulation
 python scripts\simulate_local.py --scripted
 
-# 5. ngrok startup dry-run plan (never reads .env, opens no tunnel)
+# 5. Dummy registry & codebase scanner check (§8)
+python -m app.boundaries.scanner --mode dummy --json
+
+# 6. Telemetry toggle & separate chat logging runner verification (§9)
+python scripts\run_telemetry.py --verify-toggle
+
+# 7. ngrok startup dry-run plan (never reads .env, opens no tunnel)
 python scripts\start_ngrok.py --dry-run --no-env-file --port 8000
 
-# 6. Static lint check
+# 8. Static lint check
 ruff check app scripts tests
 ```
 

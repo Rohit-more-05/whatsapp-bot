@@ -31,6 +31,7 @@ class ConversationRequest(BaseModel):
     interactive_id: str | None = None
     interactive_title: str | None = None
     location: dict[str, Any] | None = None
+    identity_verified: bool = True
     correlation_id: str | None = None
 
     def resolved_session_id(self) -> str:

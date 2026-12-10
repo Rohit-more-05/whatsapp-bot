@@ -32,23 +32,31 @@ function Invoke-Step {
     }
 }
 
-Invoke-Step -Label "1/5 Offline Startup Preflight" -Arguments @(
+Invoke-Step -Label "1/7 Offline Startup Preflight" -Arguments @(
     "-m", "app.preflight", "--mode", "offline", "--no-env-file", "--skip-port-check", "--port", "8000"
 )
 
-Invoke-Step -Label "2/5 Full Offline Pytest Suite" -Arguments @(
+Invoke-Step -Label "2/7 Full Offline Pytest Suite" -Arguments @(
     "-m", "pytest", "-v"
 )
 
-Invoke-Step -Label "3/5 Offline Webhook & Graph API v25.0 Fixture Verification" -Arguments @(
+Invoke-Step -Label "3/7 Offline Webhook & Graph API v25.0 Fixture Verification" -Arguments @(
     "scripts\verify_webhook_offline.py"
 )
 
-Invoke-Step -Label "4/5 Integrated Offline E2E Simulation (FAQ, Fare, Unavailable Drivers, Confirmation, Duplicate Delivery)" -Arguments @(
+Invoke-Step -Label "4/7 Integrated Offline E2E Simulation (FAQ, Fare, Unavailable Drivers, Confirmation, Duplicate Delivery)" -Arguments @(
     "scripts\simulate_local.py", "--scripted"
 )
 
-Invoke-Step -Label "5/5 Ngrok Startup Dry-Run Verification" -Arguments @(
+Invoke-Step -Label "5/7 Dummy Registry & Codebase Scanner Check" -Arguments @(
+    "-m", "app.boundaries.scanner", "--mode", "dummy"
+)
+
+Invoke-Step -Label "6/7 Telemetry Toggle & Separate Chat Logging Runner Verification" -Arguments @(
+    "scripts\run_telemetry.py", "--verify-toggle"
+)
+
+Invoke-Step -Label "7/7 Ngrok Startup Dry-Run Verification" -Arguments @(
     "scripts\start_ngrok.py", "--dry-run", "--no-env-file", "--port", "8000"
 )
 

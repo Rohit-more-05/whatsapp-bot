@@ -16,6 +16,7 @@ from app.channels.models import (
     WebhookProcessingResult,
 )
 from app.channels.whatsapp import parse_meta_webhook_payload, verify_meta_signature
+from app.chat_logger import ChatLogger
 from app.config import Settings
 from app.data.csv_store import (
     BookingNotFoundError,
@@ -98,11 +99,13 @@ class DefaultTekTranzitMessageHandler:
         state_store: SQLiteStateStore,
         channel: OutboundChannelBoundary,
         telemetry: TelemetryRecorder | None = None,
+        chat_logger: ChatLogger | None = None,
     ) -> None:
         self._data_store = data_store
         self._state_store = state_store
         self._channel = channel
         self._telemetry = telemetry
+        self._chat_logger = chat_logger
 
     def _session_id(self, message: InboundMessage) -> str:
         return f"{message.channel}:{message.sender_id}"
@@ -344,6 +347,21 @@ class DefaultTekTranzitMessageHandler:
                 "interactive_id": message.interactive_id,
             },
         )
+        if self._chat_logger is not None:
+            self._chat_logger.log_message(
+                session_id=session_id,
+                channel=message.channel,
+                direction="inbound",
+                role="user",
+                sender_id=message.sender_id,
+                content=user_content,
+                message_type=message.message_type,
+                correlation_id=correlation_id,
+                metadata={
+                    "message_id": message.message_id,
+                    "interactive_id": message.interactive_id,
+                },
+            )
 
         events: list[PlatformEvent] = []
         inter_id = (message.interactive_id or "").strip()
@@ -578,6 +596,18 @@ class DefaultTekTranzitMessageHandler:
                 content=assistant_summary,
                 metadata={"event_id": ev.event_id, "event_type": ev.event_type},
             )
+            if self._chat_logger is not None:
+                self._chat_logger.log_message(
+                    session_id=session_id,
+                    channel=message.channel,
+                    direction="outbound",
+                    role="assistant",
+                    sender_id=message.sender_id,
+                    content=assistant_summary,
+                    message_type=ev.event_type,
+                    correlation_id=correlation_id,
+                    metadata={"event_id": ev.event_id},
+                )
 
         return events
 

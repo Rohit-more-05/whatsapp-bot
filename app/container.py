@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import httpx
@@ -11,11 +12,13 @@ from app.boundaries.platform import (
     PlatformBoundaries,
     build_platform_boundaries,
 )
+from app.boundaries.registry import DummyRegistry, build_dummy_registry
 from app.channels.webhook import (
     DefaultTekTranzitMessageHandler,
     InboundMessageHandler,
     WebhookProcessor,
 )
+from app.chat_logger import ChatLogger
 from app.config import Settings
 from app.data.csv_store import CSVDataStore
 from app.data.sheets_sync import SheetsClientProtocol, SheetsSyncService
@@ -25,8 +28,11 @@ from app.engine import (
     GeminiModelProtocol,
     GoogleGenAIClient,
 )
+from app.integration import IntegrationEventService
+from app.security import SlidingWindowRateLimiter
 from app.state.sqlite_store import SQLiteStateStore
 from app.telemetry import TelemetryRecorder
+from app.web_chat import WebChatService
 
 
 @dataclass
@@ -36,12 +42,17 @@ class AppContainer:
     settings: Settings
     state_store: SQLiteStateStore
     telemetry: TelemetryRecorder
+    chat_logger: ChatLogger
     boundaries: PlatformBoundaries
+    dummy_registry: DummyRegistry
     sheets_sync: SheetsSyncService
     data_store: CSVDataStore
     conversation_engine: GeminiBookingFAQEngine
     message_handler: InboundMessageHandler
     webhook_processor: WebhookProcessor
+    integration_service: IntegrationEventService
+    web_chat_service: WebChatService
+    chat_rate_limiter: SlidingWindowRateLimiter
 
     def startup(self) -> None:
         """Initialize SQLite state and seed offline CSV storage if configured."""
@@ -57,6 +68,9 @@ class AppContainer:
                 "channel_mode": self.settings.channel_mode,
                 "platform_boundary_mode": self.settings.platform_boundary_mode,
                 "google_sheets_sync_enabled": self.settings.google_sheets_sync_enabled,
+                "admin_routes_shielded": self.settings.effective_shield_admin_routes,
+                "chat_logging_enabled": self.settings.chat_logging_enabled,
+                "dummy_count": len(self.dummy_registry.dummy_entries()),
                 "seed_result": seed_result,
             },
         )
@@ -83,6 +97,7 @@ def build_container(
     gemini_client: GeminiModelProtocol | None = None,
     use_gemini_handler: bool | None = None,
     message_handler: InboundMessageHandler | None = None,
+    rate_limit_time_fn: Callable[[], float] | None = None,
 ) -> AppContainer:
     """Construct a fully wired AppContainer from typed Settings."""
     state_store = SQLiteStateStore(settings.sqlite_db_path)
@@ -90,6 +105,15 @@ def build_container(
         enabled=settings.telemetry_enabled,
         store_in_sqlite=settings.telemetry_store_in_sqlite,
         state_store=state_store,
+        write_jsonl=settings.telemetry_write_jsonl,
+        jsonl_path=settings.resolved_telemetry_log_path if settings.telemetry_write_jsonl else None,
+    )
+    chat_logger = ChatLogger(
+        enabled=settings.chat_logging_enabled,
+        log_path=settings.resolved_chat_log_path,
+        store_in_sqlite=settings.chat_log_store_in_sqlite,
+        state_store=state_store,
+        redact_pii=settings.chat_log_redact_pii,
     )
     boundaries = build_platform_boundaries(
         settings=settings,
@@ -123,6 +147,7 @@ def build_container(
         state_store=state_store,
         boundaries=boundaries,
         telemetry=telemetry,
+        chat_logger=chat_logger,
         temperature=settings.gemini_temperature,
         max_tool_rounds=settings.gemini_max_tool_rounds,
         history_limit=settings.conversation_history_limit,
@@ -149,6 +174,7 @@ def build_container(
             state_store=state_store,
             channel=boundaries.channel,
             telemetry=telemetry,
+            chat_logger=chat_logger,
         )
     webhook_processor = WebhookProcessor(
         settings=settings,
@@ -156,14 +182,47 @@ def build_container(
         handler=resolved_handler,
         telemetry=telemetry,
     )
+    dummy_registry = build_dummy_registry(
+        settings=settings,
+        boundaries=boundaries,
+        model=resolved_model,
+        sheets_sync=sheets_sync,
+    )
+    integration_service = IntegrationEventService(
+        data_store=data_store,
+        state_store=state_store,
+        boundaries=boundaries,
+        telemetry=telemetry,
+        chat_logger=chat_logger,
+    )
+    web_chat_service = WebChatService(
+        data_store=data_store,
+        state_store=state_store,
+        engine=conversation_engine,
+        use_gemini_engine=should_use_gemini_handler,
+        telemetry=telemetry,
+        chat_logger=chat_logger,
+    )
+    chat_rate_limiter = SlidingWindowRateLimiter(
+        enabled=settings.chat_rate_limit_enabled,
+        ip_limit=settings.chat_rate_limit_requests,
+        session_limit=settings.chat_rate_limit_session_requests,
+        window_seconds=settings.chat_rate_limit_window_seconds,
+        time_fn=rate_limit_time_fn,
+    )
     return AppContainer(
         settings=settings,
         state_store=state_store,
         telemetry=telemetry,
+        chat_logger=chat_logger,
         boundaries=boundaries,
+        dummy_registry=dummy_registry,
         sheets_sync=sheets_sync,
         data_store=data_store,
         conversation_engine=conversation_engine,
         message_handler=resolved_handler,
         webhook_processor=webhook_processor,
+        integration_service=integration_service,
+        web_chat_service=web_chat_service,
+        chat_rate_limiter=chat_rate_limiter,
     )

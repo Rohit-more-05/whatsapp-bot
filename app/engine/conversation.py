@@ -11,6 +11,7 @@ from app.boundaries.platform import (
     OutboundChannelBoundary,
 )
 from app.channels.models import InboundMessage
+from app.chat_logger import ChatLogger
 from app.data.csv_store import CSVDataStore
 from app.engine.gemini_client import (
     GeminiConfigurationError,
@@ -196,6 +197,7 @@ class GeminiBookingFAQEngine:
         state_store: SQLiteStateStore,
         boundaries: Any | None = None,
         telemetry: TelemetryRecorder | None = None,
+        chat_logger: ChatLogger | None = None,
         temperature: float = 0.2,
         max_tool_rounds: int = 6,
         history_limit: int = 20,
@@ -205,6 +207,7 @@ class GeminiBookingFAQEngine:
         self._state_store = state_store
         self._boundaries = boundaries
         self._telemetry = telemetry
+        self._chat_logger = chat_logger
         self._temperature = temperature
         self._max_tool_rounds = max(1, max_tool_rounds)
         self._history_limit = max(2, history_limit)
@@ -254,6 +257,7 @@ class GeminiBookingFAQEngine:
             customer_id=request.customer_id,
             customer_name=request.customer_name,
             message_id=request.message_id,
+            identity_verified=request.identity_verified,
             correlation_id=request.correlation_id,
         )
 
@@ -299,6 +303,22 @@ class GeminiBookingFAQEngine:
                 "correlation_id": request.correlation_id,
             },
         )
+        if self._chat_logger is not None:
+            self._chat_logger.log_message(
+                session_id=session_id,
+                channel=request.channel,
+                direction="inbound",
+                role="user",
+                sender_id=request.customer_id,
+                content=normalized_user_text,
+                message_type=request.message_type,
+                correlation_id=request.correlation_id,
+                metadata={
+                    "message_id": request.message_id,
+                    "interactive_id": request.interactive_id,
+                    "identity_verified": request.identity_verified,
+                },
+            )
 
         # Fast-path unsupported media types without wasting a model call.
         if request.message_type not in SUPPORTED_MESSAGE_TYPES:
@@ -561,6 +581,23 @@ class GeminiBookingFAQEngine:
                 "correlation_id": ctx.correlation_id,
             },
         )
+        if self._chat_logger is not None:
+            self._chat_logger.log_message(
+                session_id=ctx.session_id,
+                channel=request.channel,
+                direction="outbound",
+                role="assistant",
+                sender_id=request.customer_id,
+                content=reply_text,
+                message_type="text",
+                intent=intent,
+                correlation_id=ctx.correlation_id,
+                metadata={
+                    "tool_names": [t.name for t in executed_tools],
+                    "booking_id": ctx.booking.booking_id if ctx.booking else None,
+                    "fallback_used": fallback_used,
+                },
+            )
 
         elapsed_ms = round((time.perf_counter() - turn_start) * 1000.0, 3)
         if self._telemetry is not None:
