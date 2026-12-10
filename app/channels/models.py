@@ -85,10 +85,12 @@ class WebhookProcessingResult(BaseModel):
     received_messages: int = 0
     processed_messages: int = 0
     duplicate_messages: int = 0
+    in_progress_messages: int = 0
     status_events: int = 0
     replies_sent: int = 0
     ignored_changes: int = 0
     reason: str = ""
     message_ids: list[str] = Field(default_factory=list)
     duplicate_message_ids: list[str] = Field(default_factory=list)
+    in_progress_message_ids: list[str] = Field(default_factory=list)
     reply_event_ids: list[str] = Field(default_factory=list)

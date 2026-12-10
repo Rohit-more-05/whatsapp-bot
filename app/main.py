@@ -21,9 +21,11 @@ from app.boundaries.scanner import scan_dummy_components
 from app.channels import (
     InboundMessageHandler,
     SimulatedChannel,
+    WebhookDeliveryInProgressError,
     WebhookProcessingResult,
     WebhookSignatureError,
     WebhookVerificationError,
+    WhatsAppSendError,
     build_simulated_interactive_webhook,
     build_simulated_text_webhook,
 )
@@ -40,7 +42,11 @@ from app.engine import (
     ConversationResponse,
     GeminiModelProtocol,
 )
-from app.integration import IntegrationEventRequest, IntegrationEventResponse
+from app.integration import (
+    IntegrationEventInProgressError,
+    IntegrationEventRequest,
+    IntegrationEventResponse,
+)
 from app.models import (
     BookingRecord,
     BookingRequest,
@@ -439,11 +445,23 @@ def create_app(
                 detail=exc.errors(include_context=False),
             ) from exc
 
-        return container.integration_service.process_event(
-            event,
-            auth_method=auth_method,
-            correlation_id=correlation_id,
-        )
+        try:
+            return container.integration_service.process_event(
+                event,
+                auth_method=auth_method,
+                correlation_id=correlation_id,
+            )
+        except IntegrationEventInProgressError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=exc.detail,
+                headers={"Retry-After": "1"},
+            ) from exc
+        except WhatsAppSendError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Integration outbound delivery failed; safe to retry: {exc}",
+            ) from exc
 
     @application.post("/chat", response_model=WebChatResponse)
     async def public_web_chat(request: Request, response: Response) -> WebChatResponse:
@@ -606,12 +624,27 @@ def create_app(
                 detail="Webhook payload must be a JSON object.",
             )
 
-        return container.webhook_processor.process_payload(
-            payload,
-            channel="whatsapp",
-            signature_validated=signature_validated,
-            correlation_id=correlation_id,
-        )
+        try:
+            return container.webhook_processor.process_payload(
+                payload,
+                channel="whatsapp",
+                signature_validated=signature_validated,
+                correlation_id=correlation_id,
+            )
+        except WebhookDeliveryInProgressError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={
+                    "message": exc.detail,
+                    "in_progress_message_ids": exc.in_progress_message_ids,
+                },
+                headers={"Retry-After": "1"},
+            ) from exc
+        except WhatsAppSendError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Webhook outbound delivery failed; safe to retry: {exc}",
+            ) from exc
 
     # --- Shielded Private Operational & Administrative Routes (/api/v1/*) ---
 
@@ -782,12 +815,27 @@ def create_app(
                 detail="Provide either 'text' or 'interactive_id' for simulated inbound messages.",
             )
 
-        result = container.webhook_processor.process_payload(
-            meta_payload,
-            channel="simulated",
-            signature_validated=False,
-            correlation_id=correlation_id,
-        )
+        try:
+            result = container.webhook_processor.process_payload(
+                meta_payload,
+                channel="simulated",
+                signature_validated=False,
+                correlation_id=correlation_id,
+            )
+        except WebhookDeliveryInProgressError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={
+                    "message": exc.detail,
+                    "in_progress_message_ids": exc.in_progress_message_ids,
+                },
+                headers={"Retry-After": "1"},
+            ) from exc
+        except WhatsAppSendError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Simulated channel outbound delivery failed; safe to retry: {exc}",
+            ) from exc
         replies: list[dict[str, Any]] = []
         if isinstance(container.boundaries.channel, SimulatedChannel):
             reply_id_set = set(result.reply_event_ids)

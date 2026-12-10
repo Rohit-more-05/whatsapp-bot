@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=Path("data"))
     sqlite_db_path: Path = Field(default=Path("data/tek_tranzit_state.db"))
     auto_seed_csv: bool = Field(default=True)
+    delivery_claim_timeout_seconds: float = Field(default=60.0, ge=0.0, le=86400.0)
 
     # Platform & channel boundaries (offline/dummy by default)
     channel_mode: Literal["simulated", "whatsapp"] = Field(default="simulated")
@@ -184,6 +185,7 @@ class Settings(BaseSettings):
             "data_dir": str(self.data_dir),
             "sqlite_db_path": str(self.sqlite_db_path),
             "auto_seed_csv": self.auto_seed_csv,
+            "delivery_claim_timeout_seconds": self.delivery_claim_timeout_seconds,
             "channel_mode": self.channel_mode,
             "platform_boundary_mode": self.platform_boundary_mode,
             "google_sheets_sync_enabled": self.google_sheets_sync_enabled,

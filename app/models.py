@@ -215,8 +215,12 @@ class IntegrationEventRecord(BaseModel):
     booking_id: str | None = None
     customer_phone_masked: str = ""
     status: str = "processed"
+    booking_completed: bool = False
+    inbound_recorded: bool = False
     thank_you_sent: bool = False
     outbound_event_id: str | None = None
+    attempt_count: int = 1
+    last_error: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now_iso)
 

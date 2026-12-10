@@ -19,9 +19,12 @@ from app.channels.simulated import (
 from app.channels.webhook import (
     DefaultTekTranzitMessageHandler,
     InboundMessageHandler,
+    WebhookDeliveryInProgressError,
     WebhookProcessor,
     WebhookSignatureError,
     WebhookVerificationError,
+    active_message_claim_token,
+    dispatch_planned_replies,
 )
 from app.channels.whatsapp import (
     WhatsAppAPIError,
@@ -50,6 +53,7 @@ __all__ = [
     "LocationPayload",
     "ParsedWebhookBatch",
     "SimulatedChannel",
+    "WebhookDeliveryInProgressError",
     "WebhookProcessingResult",
     "WebhookProcessor",
     "WebhookSignatureError",
@@ -59,6 +63,7 @@ __all__ = [
     "WhatsAppCloudAPISender",
     "WhatsAppConfigurationError",
     "WhatsAppSendError",
+    "active_message_claim_token",
     "build_booking_confirmation_payload",
     "build_interactive_buttons_payload",
     "build_interactive_list_payload",
@@ -68,6 +73,7 @@ __all__ = [
     "build_simulated_text_webhook",
     "build_text_payload",
     "compute_meta_signature",
+    "dispatch_planned_replies",
     "format_booking_confirmation_text",
     "normalize_whatsapp_recipient",
     "parse_meta_webhook_payload",

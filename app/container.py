@@ -55,8 +55,9 @@ class AppContainer:
     chat_rate_limiter: SlidingWindowRateLimiter
 
     def startup(self) -> None:
-        """Initialize SQLite state and seed offline CSV storage if configured."""
+        """Initialize SQLite state, recover abandoned claims, and seed offline CSV storage."""
         self.state_store.initialize()
+        abandoned_recovered = self.state_store.recover_abandoned_work()
         seed_result: dict[str, str] = {}
         if self.settings.auto_seed_csv:
             seed_result = self.data_store.ensure_seeded(force=False)
@@ -71,6 +72,7 @@ class AppContainer:
                 "admin_routes_shielded": self.settings.effective_shield_admin_routes,
                 "chat_logging_enabled": self.settings.chat_logging_enabled,
                 "dummy_count": len(self.dummy_registry.dummy_entries()),
+                "abandoned_recovered": abandoned_recovered,
                 "seed_result": seed_result,
             },
         )
@@ -100,7 +102,10 @@ def build_container(
     rate_limit_time_fn: Callable[[], float] | None = None,
 ) -> AppContainer:
     """Construct a fully wired AppContainer from typed Settings."""
-    state_store = SQLiteStateStore(settings.sqlite_db_path)
+    state_store = SQLiteStateStore(
+        settings.sqlite_db_path,
+        claim_timeout_seconds=settings.delivery_claim_timeout_seconds,
+    )
     telemetry = TelemetryRecorder(
         enabled=settings.telemetry_enabled,
         store_in_sqlite=settings.telemetry_store_in_sqlite,
@@ -166,6 +171,7 @@ def build_container(
         resolved_handler = GeminiInboundMessageHandler(
             engine=conversation_engine,
             channel=boundaries.channel,
+            state_store=state_store,
             telemetry=telemetry,
         )
     else:

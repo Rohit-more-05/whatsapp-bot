@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
 import json
@@ -23,9 +24,86 @@ from app.data.csv_store import (
     CSVDataStore,
     NoAvailableDriverError,
 )
-from app.models import BookingRequest, PlatformEvent, VehicleType
+from app.models import BookingRecord, BookingRequest, PlatformEvent, VehicleType
 from app.state.sqlite_store import SQLiteStateStore
 from app.telemetry import TelemetryRecorder
+
+_ACTIVE_MESSAGE_CLAIM: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "tek_tranzit_active_message_claim",
+    default=None,
+)
+
+
+def active_message_claim_token(message_id: str) -> str | None:
+    """Return the active claim_token bound for ``message_id`` in the current context, if any."""
+    bound = _ACTIVE_MESSAGE_CLAIM.get()
+    if bound is not None and bound[0] == message_id:
+        return bound[1]
+    return None
+
+
+def dispatch_planned_replies(
+    *,
+    channel: OutboundChannelBoundary,
+    state_store: SQLiteStateStore | None,
+    message_id: str,
+    planned_replies: list[dict[str, Any]],
+    recovery_state: dict[str, Any],
+) -> list[PlatformEvent]:
+    """Dispatch planned outbound replies while checkpointing each succeeded send in SQLite.
+
+    Any reply index already present in ``recovery_state["sent_replies"]`` is returned
+    directly without re-sending on redelivery.
+    """
+    claim_token = active_message_claim_token(message_id)
+    sent_replies: dict[str, Any] = dict(recovery_state.get("sent_replies") or {})
+    events: list[PlatformEvent] = []
+
+    for idx, spec in enumerate(planned_replies):
+        idx_key = str(idx)
+        if idx_key in sent_replies:
+            events.append(PlatformEvent.model_validate(sent_replies[idx_key]))
+            continue
+
+        kind = str(spec.get("kind", ""))
+        if kind == "booking_confirmation":
+            booking = BookingRecord.model_validate(spec["booking"])
+            ev = channel.send_booking_confirmation(booking)
+        elif kind == "interactive":
+            ev = channel.send_interactive(
+                recipient=str(spec["recipient"]),
+                body_text=str(spec["body_text"]),
+                buttons=list(spec.get("buttons") or []),
+                metadata=dict(spec.get("metadata") or {}),
+            )
+        elif kind == "interactive_list":
+            ev = channel.send_interactive_list(
+                recipient=str(spec["recipient"]),
+                body_text=str(spec["body_text"]),
+                button_text=str(spec["button_text"]),
+                sections=list(spec.get("sections") or []),
+                metadata=dict(spec.get("metadata") or {}),
+            )
+        elif kind == "text":
+            ev = channel.send_text(
+                recipient=str(spec["recipient"]),
+                text=str(spec["text"]),
+                metadata=dict(spec.get("metadata") or {}),
+            )
+        else:
+            raise ValueError(f"Unsupported planned reply kind: {kind!r}")
+
+        sent_replies[idx_key] = ev.model_dump(mode="json")
+        recovery_state["sent_replies"] = sent_replies
+        if state_store is not None:
+            state_store.save_message_recovery_state(
+                message_id,
+                recovery_state,
+                claim_token=claim_token,
+            )
+        events.append(ev)
+
+    return events
 
 _ROUTE_RE = re.compile(
     r"from\s+(?P<pickup>[^,]+?)\s+to\s+(?P<dropoff>[^,]+?)"
@@ -52,6 +130,24 @@ class WebhookSignatureError(RuntimeError):
     def __init__(self, detail: str, *, status_code: int = 403) -> None:
         super().__init__(detail)
         self.detail = detail
+        self.status_code = status_code
+
+
+class WebhookDeliveryInProgressError(RuntimeError):
+    """Raised when an overlapping webhook delivery targets an actively processing message."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        in_progress_message_ids: list[str],
+        result: WebhookProcessingResult | None = None,
+        status_code: int = 409,
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.in_progress_message_ids = list(in_progress_message_ids)
+        self.result = result
         self.status_code = status_code
 
 
@@ -110,27 +206,30 @@ class DefaultTekTranzitMessageHandler:
     def _session_id(self, message: InboundMessage) -> str:
         return f"{message.channel}:{message.sender_id}"
 
-    def _send_main_menu(self, message: InboundMessage, greeting_prefix: str = "") -> PlatformEvent:
+    def _plan_main_menu(
+        self, message: InboundMessage, greeting_prefix: str = ""
+    ) -> dict[str, Any]:
         intro = greeting_prefix or (
             f"Welcome to Tek Tranzit, {message.sender_name}! "
             "How can we help with your ride today?"
         )
-        return self._channel.send_interactive(
-            recipient=message.sender_id,
-            body_text=intro,
-            buttons=[
+        return {
+            "kind": "interactive",
+            "recipient": message.sender_id,
+            "body_text": intro,
+            "buttons": [
                 {"id": "action_book", "title": "Book a Cab"},
                 {"id": "action_fares", "title": "Check Fares"},
                 {"id": "action_faq", "title": "FAQs"},
             ],
-            metadata={
+            "metadata": {
                 "header_text": "Tek Tranzit Cabs",
                 "footer_text": "Reply or tap an option below",
                 "reply_to_message_id": message.message_id,
             },
-        )
+        }
 
-    def _send_fares_overview(self, message: InboundMessage) -> PlatformEvent:
+    def _plan_fares_overview(self, message: InboundMessage) -> dict[str, Any]:
         fares = self._data_store.list_fares()
         lines = ["Tek Tranzit Cab Fares (INR):"]
         buttons: list[dict[str, str]] = []
@@ -146,18 +245,19 @@ class DefaultTekTranzitMessageHandler:
                     "title": f"{rule.vehicle_type.value} Quote",
                 }
             )
-        return self._channel.send_interactive(
-            recipient=message.sender_id,
-            body_text="\n".join(lines),
-            buttons=buttons,
-            metadata={
+        return {
+            "kind": "interactive",
+            "recipient": message.sender_id,
+            "body_text": "\n".join(lines),
+            "buttons": buttons,
+            "metadata": {
                 "header_text": "Fare Card",
                 "footer_text": "Tap a cab for an instant estimate",
                 "reply_to_message_id": message.message_id,
             },
-        )
+        }
 
-    def _send_vehicle_list(self, message: InboundMessage) -> PlatformEvent:
+    def _plan_vehicle_list(self, message: InboundMessage) -> dict[str, Any]:
         fares = self._data_store.list_fares()
         rows = [
             InteractiveListRow(
@@ -171,22 +271,23 @@ class DefaultTekTranzitMessageHandler:
             for rule in fares
         ]
         section = InteractiveListSection(title="Cab Categories", rows=rows)
-        return self._channel.send_interactive_list(
-            recipient=message.sender_id,
-            body_text=(
+        return {
+            "kind": "interactive_list",
+            "recipient": message.sender_id,
+            "body_text": (
                 "Select a cab category to get started, or send:\n"
                 "'Book Sedan from Indiranagar to Airport at 10:00'"
             ),
-            button_text="Select Cab",
-            sections=[section.model_dump()],
-            metadata={
+            "button_text": "Select Cab",
+            "sections": [section.model_dump()],
+            "metadata": {
                 "header_text": "Book a Tek Tranzit Cab",
                 "footer_text": "24/7 city & airport transfers",
                 "reply_to_message_id": message.message_id,
             },
-        )
+        }
 
-    def _send_faq_list(self, message: InboundMessage) -> PlatformEvent:
+    def _plan_faq_list(self, message: InboundMessage) -> dict[str, Any]:
         faqs = self._data_store.list_faqs()[:8]
         rows = [
             InteractiveListRow(
@@ -197,24 +298,25 @@ class DefaultTekTranzitMessageHandler:
             for entry in faqs
         ]
         section = InteractiveListSection(title="Common Questions", rows=rows)
-        return self._channel.send_interactive_list(
-            recipient=message.sender_id,
-            body_text="Choose a topic below or type your question directly.",
-            button_text="Browse FAQs",
-            sections=[section.model_dump()],
-            metadata={
+        return {
+            "kind": "interactive_list",
+            "recipient": message.sender_id,
+            "body_text": "Choose a topic below or type your question directly.",
+            "button_text": "Browse FAQs",
+            "sections": [section.model_dump()],
+            "metadata": {
                 "header_text": "Tek Tranzit FAQs",
                 "footer_text": "Instant answers",
                 "reply_to_message_id": message.message_id,
             },
-        )
+        }
 
-    def _handle_vehicle_selection(
+    def _plan_vehicle_selection(
         self,
         message: InboundMessage,
         vehicle_type: VehicleType,
         session_id: str,
-    ) -> PlatformEvent:
+    ) -> dict[str, Any]:
         state = self._state_store.upsert_session(
             session_id=session_id,
             channel=message.channel,
@@ -249,37 +351,50 @@ class DefaultTekTranzitMessageHandler:
                 {"id": "action_menu", "title": "Main Menu"},
             ]
 
-        return self._channel.send_interactive(
-            recipient=message.sender_id,
-            body_text=body,
-            buttons=buttons,
-            metadata={
+        return {
+            "kind": "interactive",
+            "recipient": message.sender_id,
+            "body_text": body,
+            "buttons": buttons,
+            "metadata": {
                 "header_text": f"{vehicle_type.value} Estimate",
                 "reply_to_message_id": message.message_id,
             },
-        )
+        }
 
-    def _confirm_booking_from_session(
+    def _plan_confirm_booking_from_session(
         self,
         message: InboundMessage,
         session_id: str,
         *,
         override_vehicle: VehicleType | None = None,
         correlation_id: str | None = None,
-    ) -> list[PlatformEvent]:
+    ) -> list[dict[str, Any]]:
+        idem_key = f"{message.channel}-msg-{message.message_id}"
+        existing_booking = self._data_store.get_booking_by_idempotency_key(idem_key)
+        if existing_booking is not None:
+            return [
+                {
+                    "kind": "booking_confirmation",
+                    "booking": existing_booking.model_dump(mode="json"),
+                }
+            ]
+
         state = self._state_store.get_session_state(session_id) or {}
         pickup = str(state.get("pickup_location") or "").strip()
         dropoff = str(state.get("dropoff_location") or "").strip()
         if not pickup or not dropoff:
-            ev = self._channel.send_text(
-                recipient=message.sender_id,
-                text=(
-                    "Please share your pickup and dropoff first, for example:\n"
-                    "'Book Sedan from Indiranagar to Airport at 10:00'"
-                ),
-                metadata={"reply_to_message_id": message.message_id},
-            )
-            return [ev]
+            return [
+                {
+                    "kind": "text",
+                    "recipient": message.sender_id,
+                    "text": (
+                        "Please share your pickup and dropoff first, for example:\n"
+                        "'Book Sedan from Indiranagar to Airport at 10:00'"
+                    ),
+                    "metadata": {"reply_to_message_id": message.message_id},
+                }
+            ]
 
         vehicle = override_vehicle or VehicleType.normalize(state.get("vehicle_type") or "Sedan")
         pickup_time = str(state.get("pickup_time") or "ASAP").strip()
@@ -296,24 +411,26 @@ class DefaultTekTranzitMessageHandler:
                     vehicle_type=vehicle,
                     distance_km=distance_km,
                     channel=message.channel,
-                    idempotency_key=f"{message.channel}-msg-{message.message_id}",
+                    idempotency_key=idem_key,
                 ),
                 correlation_id=correlation_id,
             )
         except NoAvailableDriverError:
-            ev = self._channel.send_interactive(
-                recipient=message.sender_id,
-                body_text=(
-                    f"Sorry, no {vehicle.value} driver is currently available. "
-                    "Would you like to check another cab category?"
-                ),
-                buttons=[
-                    {"id": "action_fares", "title": "Other Cabs"},
-                    {"id": "action_menu", "title": "Main Menu"},
-                ],
-                metadata={"reply_to_message_id": message.message_id},
-            )
-            return [ev]
+            return [
+                {
+                    "kind": "interactive",
+                    "recipient": message.sender_id,
+                    "body_text": (
+                        f"Sorry, no {vehicle.value} driver is currently available. "
+                        "Would you like to check another cab category?"
+                    ),
+                    "buttons": [
+                        {"id": "action_fares", "title": "Other Cabs"},
+                        {"id": "action_menu", "title": "Main Menu"},
+                    ],
+                    "metadata": {"reply_to_message_id": message.message_id},
+                }
+            ]
 
         self._state_store.upsert_session(
             session_id=session_id,
@@ -324,59 +441,35 @@ class DefaultTekTranzitMessageHandler:
                 "pending_confirmation": False,
             },
         )
-        conf_event = self._channel.send_booking_confirmation(result.booking)
-        return [conf_event]
+        return [
+            {
+                "kind": "booking_confirmation",
+                "booking": result.booking.model_dump(mode="json"),
+            }
+        ]
 
-    def handle_message(
+    def _plan_replies(
         self,
         message: InboundMessage,
+        session_id: str,
         *,
         correlation_id: str | None = None,
-    ) -> list[PlatformEvent]:
-        session_id = self._session_id(message)
-        user_content = message.text or f"[{message.message_type}]"
-        self._state_store.append_turn(
-            session_id=session_id,
-            channel=message.channel,
-            customer_id=message.sender_id,
-            role="user",
-            content=user_content,
-            metadata={
-                "message_id": message.message_id,
-                "message_type": message.message_type,
-                "interactive_id": message.interactive_id,
-            },
-        )
-        if self._chat_logger is not None:
-            self._chat_logger.log_message(
-                session_id=session_id,
-                channel=message.channel,
-                direction="inbound",
-                role="user",
-                sender_id=message.sender_id,
-                content=user_content,
-                message_type=message.message_type,
-                correlation_id=correlation_id,
-                metadata={
-                    "message_id": message.message_id,
-                    "interactive_id": message.interactive_id,
-                },
-            )
-
-        events: list[PlatformEvent] = []
+    ) -> list[dict[str, Any]]:
+        planned: list[dict[str, Any]] = []
         inter_id = (message.interactive_id or "").strip()
         lowered_text = message.text.strip().lower()
 
         if message.message_type not in {"text", "interactive", "button", "location"}:
-            events.append(
-                self._channel.send_text(
-                    recipient=message.sender_id,
-                    text=(
+            planned.append(
+                {
+                    "kind": "text",
+                    "recipient": message.sender_id,
+                    "text": (
                         "Thanks for messaging Tek Tranzit! We currently support text messages, "
                         "interactive buttons, and location pins. Send 'menu' to view options."
                     ),
-                    metadata={"reply_to_message_id": message.message_id},
-                )
+                    "metadata": {"reply_to_message_id": message.message_id},
+                }
             )
         elif message.message_type == "location" and message.location is not None:
             loc_label = (
@@ -394,33 +487,34 @@ class DefaultTekTranzitMessageHandler:
                     "pickup_lon": message.location.longitude,
                 },
             )
-            events.append(
-                self._channel.send_interactive(
-                    recipient=message.sender_id,
-                    body_text=(
+            planned.append(
+                {
+                    "kind": "interactive",
+                    "recipient": message.sender_id,
+                    "body_text": (
                         f"Saved pickup location: {loc_label}.\n"
                         "Tell us your dropoff location or choose a cab below."
                     ),
-                    buttons=[
+                    "buttons": [
                         {"id": "action_book", "title": "Select Cab"},
                         {"id": "action_fares", "title": "Check Fares"},
                         {"id": "action_menu", "title": "Main Menu"},
                     ],
-                    metadata={"reply_to_message_id": message.message_id},
-                )
+                    "metadata": {"reply_to_message_id": message.message_id},
+                }
             )
         elif inter_id == "action_menu":
-            events.append(self._send_main_menu(message))
+            planned.append(self._plan_main_menu(message))
         elif inter_id == "action_fares":
-            events.append(self._send_fares_overview(message))
+            planned.append(self._plan_fares_overview(message))
         elif inter_id == "action_book":
-            events.append(self._send_vehicle_list(message))
+            planned.append(self._plan_vehicle_list(message))
         elif inter_id == "action_faq":
-            events.append(self._send_faq_list(message))
+            planned.append(self._plan_faq_list(message))
         elif inter_id.startswith("vehicle_"):
             vehicle_token = inter_id.removeprefix("vehicle_")
-            events.append(
-                self._handle_vehicle_selection(
+            planned.append(
+                self._plan_vehicle_selection(
                     message, VehicleType.normalize(vehicle_token), session_id
                 )
             )
@@ -433,19 +527,20 @@ class DefaultTekTranzitMessageHandler:
                 if entry is not None
                 else "Sorry, that FAQ topic was not found. Send 'menu' for options."
             )
-            events.append(
-                self._channel.send_text(
-                    recipient=message.sender_id,
-                    text=reply_text,
-                    metadata={"reply_to_message_id": message.message_id},
-                )
+            planned.append(
+                {
+                    "kind": "text",
+                    "recipient": message.sender_id,
+                    "text": reply_text,
+                    "metadata": {"reply_to_message_id": message.message_id},
+                }
             )
         elif inter_id == "confirm_booking" or inter_id.startswith("confirm_booking:"):
             override_vehicle: VehicleType | None = None
             if ":" in inter_id:
                 override_vehicle = VehicleType.normalize(inter_id.split(":", 1)[1])
-            events.extend(
-                self._confirm_booking_from_session(
+            planned.extend(
+                self._plan_confirm_booking_from_session(
                     message,
                     session_id,
                     override_vehicle=override_vehicle,
@@ -464,12 +559,13 @@ class DefaultTekTranzitMessageHandler:
                     f"Pickup: {booking.pickup_time}\n"
                     f"Driver: {booking.driver_name} ({booking.vehicle_number})"
                 )
-            events.append(
-                self._channel.send_text(
-                    recipient=message.sender_id,
-                    text=text,
-                    metadata={"reply_to_message_id": message.message_id},
-                )
+            planned.append(
+                {
+                    "kind": "text",
+                    "recipient": message.sender_id,
+                    "text": text,
+                    "metadata": {"reply_to_message_id": message.message_id},
+                }
             )
         elif inter_id.startswith("booking_cancel:"):
             booking_id = inter_id.removeprefix("booking_cancel:")
@@ -485,12 +581,13 @@ class DefaultTekTranzitMessageHandler:
                 )
             except BookingNotFoundError:
                 text = f"Booking {booking_id} could not be found."
-            events.append(
-                self._channel.send_text(
-                    recipient=message.sender_id,
-                    text=text,
-                    metadata={"reply_to_message_id": message.message_id},
-                )
+            planned.append(
+                {
+                    "kind": "text",
+                    "recipient": message.sender_id,
+                    "text": text,
+                    "metadata": {"reply_to_message_id": message.message_id},
+                }
             )
         else:
             # Free-text handling
@@ -524,25 +621,26 @@ class DefaultTekTranzitMessageHandler:
                     f"Est. Distance: {distance_km:.1f} km\n"
                     f"Estimated Fare: INR {quote.estimated_fare_inr:.2f}"
                 )
-                events.append(
-                    self._channel.send_interactive(
-                        recipient=message.sender_id,
-                        body_text=body,
-                        buttons=[
+                planned.append(
+                    {
+                        "kind": "interactive",
+                        "recipient": message.sender_id,
+                        "body_text": body,
+                        "buttons": [
                             {"id": "confirm_booking", "title": "Confirm Booking"},
                             {"id": "action_fares", "title": "Change Cab"},
                             {"id": "action_menu", "title": "Cancel"},
                         ],
-                        metadata={
+                        "metadata": {
                             "header_text": "Confirm Your Ride",
                             "footer_text": "Tap Confirm Booking to dispatch a driver",
                             "reply_to_message_id": message.message_id,
                         },
-                    )
+                    }
                 )
             elif lowered_text in {"confirm", "confirm booking", "yes"}:
-                events.extend(
-                    self._confirm_booking_from_session(
+                planned.extend(
+                    self._plan_confirm_booking_from_session(
                         message, session_id, correlation_id=correlation_id
                     )
                 )
@@ -557,57 +655,136 @@ class DefaultTekTranzitMessageHandler:
                         customer_id=message.sender_id,
                         state={"distance_km": distance_km},
                     )
-                    events.append(self._handle_vehicle_selection(message, vehicle, session_id))
+                    planned.append(self._plan_vehicle_selection(message, vehicle, session_id))
                 elif vehicle is not None:
-                    events.append(self._handle_vehicle_selection(message, vehicle, session_id))
+                    planned.append(self._plan_vehicle_selection(message, vehicle, session_id))
                 else:
-                    events.append(self._send_fares_overview(message))
+                    planned.append(self._plan_fares_overview(message))
             elif "book" in lowered_text:
-                events.append(self._send_vehicle_list(message))
+                planned.append(self._plan_vehicle_list(message))
             elif lowered_text in _GREETING_WORDS or any(
                 lowered_text.startswith(f"{w} ") for w in _GREETING_WORDS
             ):
-                events.append(self._send_main_menu(message))
+                planned.append(self._plan_main_menu(message))
             else:
                 faq_hits = self._data_store.search_faq(message.text, limit=1)
                 if faq_hits:
                     top = faq_hits[0]
-                    events.append(
-                        self._channel.send_text(
-                            recipient=message.sender_id,
-                            text=f"{top.question}\n\n{top.answer}",
-                            metadata={"reply_to_message_id": message.message_id},
-                        )
+                    planned.append(
+                        {
+                            "kind": "text",
+                            "recipient": message.sender_id,
+                            "text": f"{top.question}\n\n{top.answer}",
+                            "metadata": {"reply_to_message_id": message.message_id},
+                        }
                     )
                 else:
-                    events.append(self._send_main_menu(message))
+                    planned.append(self._plan_main_menu(message))
 
-        for ev in events:
-            assistant_summary = str(
-                ev.payload.get("text")
-                or ev.payload.get("body_text")
-                or ev.event_type
-            )
+        return planned
+
+    def handle_message(
+        self,
+        message: InboundMessage,
+        *,
+        correlation_id: str | None = None,
+    ) -> list[PlatformEvent]:
+        session_id = self._session_id(message)
+        user_content = message.text or f"[{message.message_type}]"
+        claim_token = active_message_claim_token(message.message_id)
+        recovery_state = self._state_store.get_message_recovery_state(message.message_id)
+
+        if not recovery_state.get("user_turn_logged"):
             self._state_store.append_turn(
                 session_id=session_id,
                 channel=message.channel,
                 customer_id=message.sender_id,
-                role="assistant",
-                content=assistant_summary,
-                metadata={"event_id": ev.event_id, "event_type": ev.event_type},
+                role="user",
+                content=user_content,
+                metadata={
+                    "message_id": message.message_id,
+                    "message_type": message.message_type,
+                    "interactive_id": message.interactive_id,
+                },
             )
             if self._chat_logger is not None:
                 self._chat_logger.log_message(
                     session_id=session_id,
                     channel=message.channel,
-                    direction="outbound",
-                    role="assistant",
+                    direction="inbound",
+                    role="user",
                     sender_id=message.sender_id,
-                    content=assistant_summary,
-                    message_type=ev.event_type,
+                    content=user_content,
+                    message_type=message.message_type,
                     correlation_id=correlation_id,
-                    metadata={"event_id": ev.event_id},
+                    metadata={
+                        "message_id": message.message_id,
+                        "interactive_id": message.interactive_id,
+                    },
                 )
+            recovery_state["user_turn_logged"] = True
+            self._state_store.save_message_recovery_state(
+                message.message_id,
+                recovery_state,
+                claim_token=claim_token,
+            )
+
+        planned_replies = recovery_state.get("planned_replies")
+        if not isinstance(planned_replies, list):
+            planned_replies = self._plan_replies(
+                message,
+                session_id,
+                correlation_id=correlation_id,
+            )
+            recovery_state["planned_replies"] = planned_replies
+            recovery_state.setdefault("sent_replies", {})
+            self._state_store.save_message_recovery_state(
+                message.message_id,
+                recovery_state,
+                claim_token=claim_token,
+            )
+
+        events = dispatch_planned_replies(
+            channel=self._channel,
+            state_store=self._state_store,
+            message_id=message.message_id,
+            planned_replies=planned_replies,
+            recovery_state=recovery_state,
+        )
+
+        if not recovery_state.get("assistant_turns_logged"):
+            for ev in events:
+                assistant_summary = str(
+                    ev.payload.get("text")
+                    or ev.payload.get("body_text")
+                    or ev.event_type
+                )
+                self._state_store.append_turn(
+                    session_id=session_id,
+                    channel=message.channel,
+                    customer_id=message.sender_id,
+                    role="assistant",
+                    content=assistant_summary,
+                    metadata={"event_id": ev.event_id, "event_type": ev.event_type},
+                )
+                if self._chat_logger is not None:
+                    self._chat_logger.log_message(
+                        session_id=session_id,
+                        channel=message.channel,
+                        direction="outbound",
+                        role="assistant",
+                        sender_id=message.sender_id,
+                        content=assistant_summary,
+                        message_type=ev.event_type,
+                        correlation_id=correlation_id,
+                        metadata={"event_id": ev.event_id},
+                    )
+            recovery_state["assistant_turns_logged"] = True
+            self._state_store.save_message_recovery_state(
+                message.message_id,
+                recovery_state,
+                claim_token=claim_token,
+            )
 
         return events
 
@@ -755,17 +932,18 @@ class WebhookProcessor:
 
         processed_ids: list[str] = []
         duplicate_ids: list[str] = []
+        in_progress_ids: list[str] = []
         reply_event_ids: list[str] = []
 
         for msg in batch.messages:
             payload_hash = _hash_payload(msg.raw_payload)
-            is_first_delivery = self._state_store.mark_message_processed(
+            claim = self._state_store.claim_message_processing(
                 message_id=msg.message_id,
                 channel=msg.channel,
                 sender_id=msg.sender_id,
                 payload_hash=payload_hash,
             )
-            if not is_first_delivery:
+            if claim.outcome == "completed":
                 duplicate_ids.append(msg.message_id)
                 if self._telemetry is not None:
                     self._telemetry.emit(
@@ -781,9 +959,62 @@ class WebhookProcessor:
                     )
                 continue
 
-            reply_events = self._handler.handle_message(msg, correlation_id=correlation_id)
+            if claim.outcome == "in_progress":
+                in_progress_ids.append(msg.message_id)
+                if self._telemetry is not None:
+                    self._telemetry.emit(
+                        "webhook.message.in_progress",
+                        component="channels.webhook",
+                        status="ok",
+                        level="WARNING",
+                        correlation_id=correlation_id,
+                        attributes={
+                            "message_id": msg.message_id,
+                            "sender_phone": msg.sender_id,
+                            "channel": msg.channel,
+                            "attempt_count": claim.attempt_count,
+                        },
+                    )
+                continue
+
+            assert claim.claim_token is not None
+            ctx_token = _ACTIVE_MESSAGE_CLAIM.set((msg.message_id, claim.claim_token))
+            try:
+                reply_events = self._handler.handle_message(msg, correlation_id=correlation_id)
+            except Exception as exc:
+                self._state_store.fail_message_processing(
+                    msg.message_id,
+                    claim_token=claim.claim_token,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                if self._telemetry is not None:
+                    self._telemetry.emit(
+                        "webhook.message.failed",
+                        component="channels.webhook",
+                        status="error",
+                        level="ERROR",
+                        correlation_id=correlation_id,
+                        attributes={
+                            "message_id": msg.message_id,
+                            "message_type": msg.message_type,
+                            "sender_phone": msg.sender_id,
+                            "channel": msg.channel,
+                            "attempt_count": claim.attempt_count,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                raise
+            finally:
+                _ACTIVE_MESSAGE_CLAIM.reset(ctx_token)
+
+            event_ids = [ev.event_id for ev in reply_events]
+            self._state_store.complete_message_processing(
+                msg.message_id,
+                claim_token=claim.claim_token,
+                reply_event_ids=event_ids,
+            )
             processed_ids.append(msg.message_id)
-            reply_event_ids.extend(ev.event_id for ev in reply_events)
+            reply_event_ids.extend(event_ids)
             if self._telemetry is not None:
                 self._telemetry.emit(
                     "webhook.message.processed",
@@ -796,27 +1027,45 @@ class WebhookProcessor:
                         "sender_phone": msg.sender_id,
                         "channel": msg.channel,
                         "replies_sent": len(reply_events),
+                        "recovered": claim.outcome == "reclaimed",
+                        "attempt_count": claim.attempt_count,
                     },
                 )
 
         reason = ""
         if not batch.messages and batch.statuses:
             reason = "status_only"
+        elif batch.messages and not processed_ids and in_progress_ids:
+            reason = "in_progress"
         elif batch.messages and not processed_ids and duplicate_ids:
             reason = "duplicate_only"
 
-        return WebhookProcessingResult(
-            status="ok",
+        result = WebhookProcessingResult(
+            status="in_progress" if in_progress_ids else "ok",
             channel=channel,
             signature_validated=signature_validated,
             received_messages=len(batch.messages),
             processed_messages=len(processed_ids),
             duplicate_messages=len(duplicate_ids),
+            in_progress_messages=len(in_progress_ids),
             status_events=len(batch.statuses),
             replies_sent=len(reply_event_ids),
             ignored_changes=batch.ignored_changes,
             reason=reason,
             message_ids=processed_ids,
             duplicate_message_ids=duplicate_ids,
+            in_progress_message_ids=in_progress_ids,
             reply_event_ids=reply_event_ids,
         )
+
+        if in_progress_ids:
+            raise WebhookDeliveryInProgressError(
+                (
+                    "Webhook message delivery is already in progress on another worker: "
+                    f"{', '.join(in_progress_ids)}"
+                ),
+                in_progress_message_ids=in_progress_ids,
+                result=result,
+            )
+
+        return result

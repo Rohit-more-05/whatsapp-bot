@@ -9,8 +9,18 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.boundaries.platform import PlatformBoundaries
 from app.chat_logger import ChatLogger
 from app.data.csv_store import BookingNotFoundError, CSVDataStore
+from app.models import BookingStatus
 from app.state.sqlite_store import SQLiteStateStore
 from app.telemetry import TelemetryRecorder, mask_phone
+
+
+class IntegrationEventInProgressError(RuntimeError):
+    """Raised when an overlapping integration event targets an active in-flight delivery."""
+
+    def __init__(self, detail: str, *, status_code: int = 409) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.status_code = status_code
 
 SUPPORTED_INTEGRATION_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -162,7 +172,7 @@ class IntegrationEventService:
         raw_phone = event.resolved_customer_phone()
         masked_phone = mask_phone(raw_phone) if raw_phone else ""
 
-        claimed, existing = self._state_store.claim_integration_event(
+        claim = self._state_store.claim_integration_event(
             idempotency_key=idempotency_key,
             event_id=event.event_id,
             event_type=event.event_type,
@@ -171,8 +181,9 @@ class IntegrationEventService:
             customer_phone_masked=masked_phone,
             payload=event.payload,
         )
+        existing = claim.record
 
-        if not claimed:
+        if claim.outcome == "completed":
             if self._telemetry is not None:
                 self._telemetry.emit(
                     "integration.event.duplicate",
@@ -202,153 +213,279 @@ class IntegrationEventService:
                 correlation_id=correlation_id,
             )
 
-        # Look up booking in local CSV store if available to enrich details and complete ride.
-        booking_record = self._data_store.get_booking(booking_id) if booking_id else None
-        booking_completed = False
-        if booking_record is not None and event.event_type in COMPLETION_EVENTS:
-            try:
-                booking_record = self._data_store.complete_booking(
-                    booking_record.booking_id,
+        if claim.outcome == "in_progress":
+            if self._telemetry is not None:
+                self._telemetry.emit(
+                    "integration.event.in_progress",
+                    component="integration.events",
+                    status="ok",
+                    level="WARNING",
                     correlation_id=correlation_id,
+                    attributes={
+                        "event_id": event.event_id,
+                        "idempotency_key": idempotency_key,
+                        "event_type": event.event_type,
+                        "source": event.source,
+                        "booking_id": booking_id,
+                        "attempt_count": existing.attempt_count,
+                    },
                 )
-                booking_completed = True
-            except BookingNotFoundError:
-                booking_completed = False
+            raise IntegrationEventInProgressError(
+                f"Integration event {idempotency_key!r} is already being processed."
+            )
 
-        recipient_phone = raw_phone or (
-            booking_record.customer_phone if booking_record is not None else None
-        )
-        customer_name = (
-            event.customer_name
-            or str(event.payload.get("customer_name") or "").strip()
-            or (booking_record.customer_name if booking_record is not None else "Valued Rider")
-        )
-        pickup = str(event.payload.get("pickup_location") or "").strip() or (
-            booking_record.pickup_location if booking_record is not None else None
-        )
-        dropoff = str(event.payload.get("dropoff_location") or "").strip() or (
-            booking_record.dropoff_location if booking_record is not None else None
-        )
-        driver_name = str(event.payload.get("driver_name") or "").strip() or (
-            booking_record.driver_name if booking_record is not None else None
-        )
-        fare_raw = event.payload.get("estimated_fare_inr")
-        estimated_fare: float | None = None
-        if fare_raw is not None:
-            try:
-                estimated_fare = float(fare_raw)
-            except (TypeError, ValueError):
-                estimated_fare = None
-        elif booking_record is not None:
-            estimated_fare = booking_record.estimated_fare_inr
+        assert claim.claim_token is not None
+        claim_token = claim.claim_token
+        booking_completed = existing.booking_completed
+        inbound_recorded = existing.inbound_recorded
+        final_masked = existing.customer_phone_masked or masked_phone
+        active_ty_key: str | None = None
+        active_ty_token: str | None = None
 
-        final_masked = mask_phone(recipient_phone) if recipient_phone else masked_phone
-
-        # Record inbound integration event on the platform boundary log.
-        self._state_store.record_platform_event(
-            boundary="integration_inbound",
-            event_type=event.event_type,
-            payload={
-                "event_id": event.event_id,
-                "idempotency_key": idempotency_key,
-                "source": event.source,
-                "booking_id": booking_id,
-                "customer_phone_masked": final_masked,
-                "auth_method": auth_method,
-            },
-            status="received",
-        )
-
-        thank_you_sent = False
-        thank_you_deduplicated = False
-        outbound_event_id: str | None = None
-        final_status = "processed"
-
-        if event.event_type in THANK_YOU_TRIGGER_EVENTS:
-            if not recipient_phone:
-                final_status = "processed_no_recipient"
-            else:
-                thank_you_key = (
-                    f"thank_you:booking:{booking_id}"
-                    if booking_id
-                    else f"thank_you:event:{idempotency_key}"
-                )
-                claimed_ty = self._state_store.claim_thank_you_delivery(
-                    dedup_key=thank_you_key,
-                    booking_id=booking_id,
-                    event_id=event.event_id,
-                )
-                if not claimed_ty:
-                    thank_you_deduplicated = True
-                    final_status = "thank_you_already_sent"
+        try:
+            # Look up booking in local CSV store if available to enrich details and complete ride.
+            booking_record = self._data_store.get_booking(booking_id) if booking_id else None
+            if (
+                booking_record is not None
+                and event.event_type in COMPLETION_EVENTS
+                and not booking_completed
+            ):
+                if booking_record.status == BookingStatus.COMPLETED:
+                    booking_completed = True
                 else:
-                    body = _build_thank_you_message(
-                        customer_name=customer_name,
-                        booking_id=booking_id,
-                        pickup_location=pickup,
-                        dropoff_location=dropoff,
-                        driver_name=driver_name,
-                        estimated_fare_inr=estimated_fare,
-                    )
                     try:
-                        outbound = self._boundaries.channel.send_interactive(
-                            recipient=recipient_phone,
-                            body_text=body,
-                            buttons=[
-                                {"id": "rate_5", "title": "Rate 5 Stars"},
-                                {"id": "action_book", "title": "Book Again"},
-                                {"id": "action_faq", "title": "Support"},
-                            ],
-                            metadata={
-                                "header_text": "Thank You from Tek Tranzit",
-                                "footer_text": "We appreciate riding with you",
-                                "integration_event_id": event.event_id,
-                                "booking_id": booking_id or "",
-                                "flow": "thank_you",
-                            },
+                        booking_record = self._data_store.complete_booking(
+                            booking_record.booking_id,
+                            correlation_id=correlation_id,
                         )
-                    except Exception:
-                        self._state_store.release_thank_you_delivery(thank_you_key)
+                        booking_completed = True
+                    except BookingNotFoundError:
+                        booking_completed = False
+                if booking_completed:
+                    self._state_store.update_integration_event_progress(
+                        idempotency_key,
+                        claim_token=claim_token,
+                        booking_completed=True,
+                    )
+
+            recipient_phone = raw_phone or (
+                booking_record.customer_phone if booking_record is not None else None
+            )
+            customer_name = (
+                event.customer_name
+                or str(event.payload.get("customer_name") or "").strip()
+                or (booking_record.customer_name if booking_record is not None else "Valued Rider")
+            )
+            pickup = str(event.payload.get("pickup_location") or "").strip() or (
+                booking_record.pickup_location if booking_record is not None else None
+            )
+            dropoff = str(event.payload.get("dropoff_location") or "").strip() or (
+                booking_record.dropoff_location if booking_record is not None else None
+            )
+            driver_name = str(event.payload.get("driver_name") or "").strip() or (
+                booking_record.driver_name if booking_record is not None else None
+            )
+            fare_raw = event.payload.get("estimated_fare_inr")
+            estimated_fare: float | None = None
+            if fare_raw is not None:
+                try:
+                    estimated_fare = float(fare_raw)
+                except (TypeError, ValueError):
+                    estimated_fare = None
+            elif booking_record is not None:
+                estimated_fare = booking_record.estimated_fare_inr
+
+            final_masked = mask_phone(recipient_phone) if recipient_phone else final_masked
+
+            # Record inbound integration event once on the platform boundary log.
+            if not inbound_recorded:
+                self._state_store.record_platform_event(
+                    boundary="integration_inbound",
+                    event_type=event.event_type,
+                    payload={
+                        "event_id": event.event_id,
+                        "idempotency_key": idempotency_key,
+                        "source": event.source,
+                        "booking_id": booking_id,
+                        "customer_phone_masked": final_masked,
+                        "auth_method": auth_method,
+                    },
+                    status="received",
+                )
+                inbound_recorded = True
+                self._state_store.update_integration_event_progress(
+                    idempotency_key,
+                    claim_token=claim_token,
+                    inbound_recorded=True,
+                    customer_phone_masked=final_masked,
+                )
+
+            thank_you_sent = False
+            persisted_thank_you_sent = False
+            thank_you_deduplicated = False
+            outbound_event_id: str | None = existing.outbound_event_id
+            final_status = "processed"
+
+            if event.event_type in THANK_YOU_TRIGGER_EVENTS:
+                if not recipient_phone:
+                    final_status = "processed_no_recipient"
+                else:
+                    thank_you_key = (
+                        f"thank_you:booking:{booking_id}"
+                        if booking_id
+                        else f"thank_you:event:{idempotency_key}"
+                    )
+                    ty_claim = self._state_store.claim_thank_you_delivery(
+                        dedup_key=thank_you_key,
+                        booking_id=booking_id,
+                        event_id=event.event_id,
+                    )
+                    if ty_claim.outcome == "in_progress":
                         self._state_store.finalize_integration_event(
                             idempotency_key,
+                            claim_token=claim_token,
                             status="delivery_failed",
                             thank_you_sent=False,
+                            booking_completed=booking_completed,
+                            outbound_event_id=outbound_event_id,
                             customer_phone_masked=final_masked,
+                            last_error="thank_you_delivery_in_progress",
                         )
-                        raise
-
-                    thank_you_sent = True
-                    outbound_event_id = outbound.event_id
-                    self._state_store.update_thank_you_delivery(
-                        thank_you_key,
-                        outbound_event_id=outbound_event_id,
-                    )
-
-                    if self._chat_logger is not None:
-                        self._chat_logger.log_message(
-                            session_id=f"integration:{booking_id or event.event_id}",
-                            channel=self._boundaries.channel.boundary_name,
-                            direction="outbound",
-                            role="assistant",
-                            sender_id=recipient_phone,
-                            content=body,
-                            message_type="interactive",
-                            intent="thank_you",
-                            correlation_id=correlation_id,
-                            metadata={
-                                "integration_event_id": event.event_id,
-                                "booking_id": booking_id,
-                                "outbound_event_id": outbound_event_id,
-                            },
+                        raise IntegrationEventInProgressError(
+                            f"Thank-you delivery for {thank_you_key!r} is already in progress."
                         )
 
-        self._state_store.finalize_integration_event(
-            idempotency_key,
-            status=final_status,
-            thank_you_sent=thank_you_sent,
-            outbound_event_id=outbound_event_id,
-            customer_phone_masked=final_masked,
-        )
+                    if ty_claim.outcome == "already_sent":
+                        thank_you_deduplicated = True
+                        outbound_event_id = ty_claim.outbound_event_id
+                        if ty_claim.event_id == event.event_id:
+                            # Prior attempt of this exact event already sent the thank-you
+                            # before crashing; finalize without re-sending.
+                            persisted_thank_you_sent = True
+                            final_status = "processed"
+                        else:
+                            final_status = "thank_you_already_sent"
+                    else:
+                        assert ty_claim.claim_token is not None
+                        active_ty_key = thank_you_key
+                        active_ty_token = ty_claim.claim_token
+                        body = _build_thank_you_message(
+                            customer_name=customer_name,
+                            booking_id=booking_id,
+                            pickup_location=pickup,
+                            dropoff_location=dropoff,
+                            driver_name=driver_name,
+                            estimated_fare_inr=estimated_fare,
+                        )
+                        try:
+                            outbound = self._boundaries.channel.send_interactive(
+                                recipient=recipient_phone,
+                                body_text=body,
+                                buttons=[
+                                    {"id": "rate_5", "title": "Rate 5 Stars"},
+                                    {"id": "action_book", "title": "Book Again"},
+                                    {"id": "action_faq", "title": "Support"},
+                                ],
+                                metadata={
+                                    "header_text": "Thank You from Tek Tranzit",
+                                    "footer_text": "We appreciate riding with you",
+                                    "integration_event_id": event.event_id,
+                                    "booking_id": booking_id or "",
+                                    "flow": "thank_you",
+                                },
+                            )
+                        except Exception as exc:
+                            self._state_store.fail_thank_you_delivery(
+                                thank_you_key,
+                                claim_token=ty_claim.claim_token,
+                            )
+                            active_ty_key = None
+                            active_ty_token = None
+                            self._state_store.finalize_integration_event(
+                                idempotency_key,
+                                claim_token=claim_token,
+                                status="delivery_failed",
+                                thank_you_sent=False,
+                                booking_completed=booking_completed,
+                                customer_phone_masked=final_masked,
+                                last_error=f"{type(exc).__name__}: {exc}",
+                            )
+                            if self._telemetry is not None:
+                                self._telemetry.emit(
+                                    "integration.event.delivery_failed",
+                                    component="integration.events",
+                                    status="error",
+                                    level="ERROR",
+                                    correlation_id=correlation_id,
+                                    attributes={
+                                        "event_id": event.event_id,
+                                        "idempotency_key": idempotency_key,
+                                        "booking_id": booking_id,
+                                        "attempt_count": existing.attempt_count,
+                                        "error_type": type(exc).__name__,
+                                    },
+                                )
+                            raise
+
+                        thank_you_sent = True
+                        persisted_thank_you_sent = True
+                        outbound_event_id = outbound.event_id
+                        self._state_store.complete_thank_you_delivery(
+                            thank_you_key,
+                            claim_token=ty_claim.claim_token,
+                            outbound_event_id=outbound_event_id,
+                        )
+                        active_ty_key = None
+                        active_ty_token = None
+
+                        if self._chat_logger is not None:
+                            self._chat_logger.log_message(
+                                session_id=f"integration:{booking_id or event.event_id}",
+                                channel=self._boundaries.channel.boundary_name,
+                                direction="outbound",
+                                role="assistant",
+                                sender_id=recipient_phone,
+                                content=body,
+                                message_type="interactive",
+                                intent="thank_you",
+                                correlation_id=correlation_id,
+                                metadata={
+                                    "integration_event_id": event.event_id,
+                                    "booking_id": booking_id,
+                                    "outbound_event_id": outbound_event_id,
+                                },
+                            )
+
+            self._state_store.finalize_integration_event(
+                idempotency_key,
+                claim_token=claim_token,
+                status=final_status,
+                thank_you_sent=persisted_thank_you_sent,
+                booking_completed=booking_completed,
+                outbound_event_id=outbound_event_id,
+                customer_phone_masked=final_masked,
+            )
+        except IntegrationEventInProgressError:
+            raise
+        except Exception as exc:
+            if active_ty_key is not None and active_ty_token is not None:
+                self._state_store.fail_thank_you_delivery(
+                    active_ty_key,
+                    claim_token=active_ty_token,
+                )
+            # Ensure non-send failures never strand the event permanently in 'processing'.
+            current = self._state_store.get_integration_event(idempotency_key)
+            if current is not None and current.status == "processing":
+                self._state_store.finalize_integration_event(
+                    idempotency_key,
+                    claim_token=claim_token,
+                    status="failed",
+                    thank_you_sent=False,
+                    booking_completed=booking_completed,
+                    customer_phone_masked=final_masked,
+                    last_error=f"{type(exc).__name__}: {exc}",
+                )
+            raise
 
         if self._telemetry is not None:
             self._telemetry.emit(
@@ -366,6 +503,8 @@ class IntegrationEventService:
                     "thank_you_sent": thank_you_sent,
                     "thank_you_deduplicated": thank_you_deduplicated,
                     "booking_completed": booking_completed,
+                    "recovered": claim.outcome == "reclaimed",
+                    "attempt_count": existing.attempt_count,
                     "auth_method": auth_method,
                 },
             )

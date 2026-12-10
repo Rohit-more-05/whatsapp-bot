@@ -11,6 +11,7 @@ from app.boundaries.platform import (
     OutboundChannelBoundary,
 )
 from app.channels.models import InboundMessage
+from app.channels.webhook import active_message_claim_token, dispatch_planned_replies
 from app.chat_logger import ChatLogger
 from app.data.csv_store import CSVDataStore
 from app.engine.gemini_client import (
@@ -652,10 +653,15 @@ class GeminiInboundMessageHandler:
         *,
         engine: ConversationEngine,
         channel: OutboundChannelBoundary,
+        state_store: SQLiteStateStore | None = None,
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
         self._engine = engine
         self._channel = channel
+        resolved_store = state_store if state_store is not None else getattr(engine, "_state_store", None)
+        self._state_store: SQLiteStateStore | None = (
+            resolved_store if isinstance(resolved_store, SQLiteStateStore) else None
+        )
         self._telemetry = telemetry
 
     def handle_message(
@@ -664,45 +670,76 @@ class GeminiInboundMessageHandler:
         *,
         correlation_id: str | None = None,
     ) -> list[PlatformEvent]:
-        conv_request = ConversationRequest(
-            customer_id=message.sender_id,
-            customer_name=message.sender_name,
-            channel=message.channel,
-            text=message.text,
-            message_id=message.message_id,
-            message_type=message.message_type,
-            interactive_id=message.interactive_id,
-            interactive_title=message.interactive_title,
-            location=message.location.model_dump() if message.location is not None else None,
-            correlation_id=correlation_id,
+        claim_token = active_message_claim_token(message.message_id)
+        recovery_state: dict[str, Any] = (
+            self._state_store.get_message_recovery_state(message.message_id)
+            if self._state_store is not None
+            else {}
         )
-        response = self._engine.handle_turn(conv_request)
+        planned_replies = recovery_state.get("planned_replies")
 
-        events: list[PlatformEvent] = []
-        if response.booking is not None and response.booking_created:
-            events.append(self._channel.send_booking_confirmation(response.booking))
-        elif response.suggested_actions:
-            events.append(
-                self._channel.send_interactive(
-                    recipient=message.sender_id,
-                    body_text=response.reply_text,
-                    buttons=[action.model_dump() for action in response.suggested_actions[:3]],
-                    metadata={
-                        "reply_to_message_id": message.message_id,
-                        "intent": response.intent,
-                    },
-                )
+        if not isinstance(planned_replies, list):
+            conv_request = ConversationRequest(
+                customer_id=message.sender_id,
+                customer_name=message.sender_name,
+                channel=message.channel,
+                text=message.text,
+                message_id=message.message_id,
+                message_type=message.message_type,
+                interactive_id=message.interactive_id,
+                interactive_title=message.interactive_title,
+                location=message.location.model_dump() if message.location is not None else None,
+                correlation_id=correlation_id,
             )
-        else:
-            events.append(
-                self._channel.send_text(
-                    recipient=message.sender_id,
-                    text=response.reply_text,
-                    metadata={
-                        "reply_to_message_id": message.message_id,
-                        "intent": response.intent,
-                    },
-                )
-            )
+            response = self._engine.handle_turn(conv_request)
 
-        return events
+            planned_replies = []
+            if response.booking is not None and response.booking_created:
+                planned_replies.append(
+                    {
+                        "kind": "booking_confirmation",
+                        "booking": response.booking.model_dump(mode="json"),
+                    }
+                )
+            elif response.suggested_actions:
+                planned_replies.append(
+                    {
+                        "kind": "interactive",
+                        "recipient": message.sender_id,
+                        "body_text": response.reply_text,
+                        "buttons": [action.model_dump() for action in response.suggested_actions[:3]],
+                        "metadata": {
+                            "reply_to_message_id": message.message_id,
+                            "intent": response.intent,
+                        },
+                    }
+                )
+            else:
+                planned_replies.append(
+                    {
+                        "kind": "text",
+                        "recipient": message.sender_id,
+                        "text": response.reply_text,
+                        "metadata": {
+                            "reply_to_message_id": message.message_id,
+                            "intent": response.intent,
+                        },
+                    }
+                )
+
+            recovery_state["planned_replies"] = planned_replies
+            recovery_state.setdefault("sent_replies", {})
+            if self._state_store is not None:
+                self._state_store.save_message_recovery_state(
+                    message.message_id,
+                    recovery_state,
+                    claim_token=claim_token,
+                )
+
+        return dispatch_planned_replies(
+            channel=self._channel,
+            state_store=self._state_store,
+            message_id=message.message_id,
+            planned_replies=planned_replies,
+            recovery_state=recovery_state,
+        )
