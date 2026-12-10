@@ -1,0 +1,41 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100200300400500",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15551234567",
+              "phone_number_id": "998877665544332"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Kabir Das"
+                },
+                "wa_id": "919844556677"
+              }
+            ],
+            "messages": [
+              {
+                "from": "919844556677",
+                "id": "wamid.HBgMOTE5ODQ0NTU2Njc3FQIAERgSSU1BR0UwMQ==",
+                "timestamp": "1733840300",
+                "type": "image",
+                "image": {
+                  "mime_type": "image/jpeg",
+                  "sha256": "abc123",
+                  "id": "media_id_123"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

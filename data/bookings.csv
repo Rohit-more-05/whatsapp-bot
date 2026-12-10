@@ -1,0 +1,1 @@
+booking_id,idempotency_key,created_at,updated_at,status,channel,customer_phone,customer_name,pickup_location,dropoff_location,pickup_time,vehicle_type,distance_km,estimated_fare_inr,currency,driver_id,driver_name,driver_phone,vehicle_number,notes,sheets_synced

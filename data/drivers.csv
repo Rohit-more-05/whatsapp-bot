@@ -1,0 +1,8 @@
+driver_id,name,phone,vehicle_type,vehicle_model,vehicle_number,zone,rating,status,current_booking_id
+DRV-101,Aarav Sharma,+919800001101,Mini,Maruti WagonR,KA-01-TT-1101,Central,4.8,available,
+DRV-102,Priya Nair,+919800001102,Mini,Hyundai Grand i10,KA-01-TT-1102,Airport,4.9,available,
+DRV-201,Rohan Kulkarni,+919800002201,Sedan,Maruti Dzire,KA-03-TT-2201,Airport,4.9,available,
+DRV-202,Meera Iyer,+919800002202,Sedan,Honda Amaze,KA-03-TT-2202,TechPark,4.7,available,
+DRV-203,Vikram Rao,+919800002203,Sedan,Hyundai Aura,KA-03-TT-2203,Central,4.6,offline,
+DRV-301,Kabir Singh,+919800003301,SUV,Toyota Innova Crysta,KA-05-TT-3301,Airport,4.9,available,
+DRV-302,Neha Deshmukh,+919800003302,SUV,Maruti Ertiga,KA-05-TT-3302,Central,4.8,available,

@@ -1,0 +1,62 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100200300400500",
+      "changes": [
+        {
+          "field": "account_alerts",
+          "value": {
+            "entity_type": "BUSINESS"
+          }
+        },
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15551234567",
+              "phone_number_id": "998877665544332"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Meera Iyer"
+                },
+                "wa_id": "919833445566"
+              }
+            ],
+            "statuses": [
+              {
+                "id": "wamid.HBgMOTE5ODMzNDQ1NTY2FQIAERgSU0VOVDAx",
+                "status": "sent",
+                "timestamp": "1733840250",
+                "recipient_id": "919833445566"
+              }
+            ],
+            "messages": [
+              {
+                "from": "919833445566",
+                "id": "wamid.HBgMOTE5ODMzNDQ1NTY2FQIAERgSQkFUQ0gwMQ==",
+                "timestamp": "1733840255",
+                "type": "text",
+                "text": {
+                  "body": "Do you offer airport pickup?"
+                }
+              },
+              {
+                "from": "919833445566",
+                "id": "wamid.HBgMOTE5ODMzNDQ1NTY2FQIAERgSQkFUQ0gwMQ==",
+                "timestamp": "1733840255",
+                "type": "text",
+                "text": {
+                  "body": "Do you offer airport pickup?"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

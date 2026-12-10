@@ -1,0 +1,4 @@
+vehicle_type,base_fare_inr,per_km_inr,per_min_inr,minimum_fare_inr,waiting_per_min_inr,night_surcharge_pct,seating_capacity,luggage_capacity,description
+Mini,60.0,12.0,1.5,110.0,2.0,15.0,4,2,Compact AC hatchback ideal for quick city rides and budget commuters.
+Sedan,90.0,16.0,2.0,160.0,2.5,15.0,4,3,Comfortable AC sedan with spacious boot for airport and business trips.
+SUV,140.0,22.0,2.5,240.0,3.0,20.0,6,5,"Spacious 6-seater AC SUV suited for families, groups, and outstation travel."

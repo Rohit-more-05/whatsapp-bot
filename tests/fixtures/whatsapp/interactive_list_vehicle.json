@@ -1,0 +1,44 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100200300400500",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15551234567",
+              "phone_number_id": "998877665544332"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Priya Nair"
+                },
+                "wa_id": "919811223344"
+              }
+            ],
+            "messages": [
+              {
+                "from": "919811223344",
+                "id": "wamid.HBgMOTE5ODExMjIzMzQ0FQIAERgSTElTVFNVVjE=",
+                "timestamp": "1733840150",
+                "type": "interactive",
+                "interactive": {
+                  "type": "list_reply",
+                  "list_reply": {
+                    "id": "vehicle_suv",
+                    "title": "SUV",
+                    "description": "Base INR 140, INR 22/km, 6 seats"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

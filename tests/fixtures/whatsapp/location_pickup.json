@@ -1,0 +1,42 @@
+{
+  "object": "whatsapp_business_account",
+  "entry": [
+    {
+      "id": "100200300400500",
+      "changes": [
+        {
+          "field": "messages",
+          "value": {
+            "messaging_product": "whatsapp",
+            "metadata": {
+              "display_phone_number": "15551234567",
+              "phone_number_id": "998877665544332"
+            },
+            "contacts": [
+              {
+                "profile": {
+                  "name": "Rohan Verma"
+                },
+                "wa_id": "919822334455"
+              }
+            ],
+            "messages": [
+              {
+                "from": "919822334455",
+                "id": "wamid.HBgMOTE5ODIyMzM0NDU1FQIAERgSTE9DMDAx",
+                "timestamp": "1733840180",
+                "type": "location",
+                "location": {
+                  "latitude": 12.9716,
+                  "longitude": 77.5946,
+                  "name": "MG Road Metro Station",
+                  "address": "MG Road, Bengaluru"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
