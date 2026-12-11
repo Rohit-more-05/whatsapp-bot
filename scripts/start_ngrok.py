@@ -35,6 +35,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Local FastAPI port to expose (default: PORT from settings, typically 8000).",
     )
     parser.add_argument(
+        "--domain",
+        default=None,
+        help="Optional reserved static ngrok domain (defaults to NGROK_DOMAIN from .env).",
+    )
+    parser.add_argument(
         "--env-file",
         default=".env",
         help="Environment file to load (default: .env). Ignored with --no-env-file.",
@@ -68,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = load_settings(env_file=env_path, **overrides)
 
     if args.dry_run:
-        plan = build_dry_run_plan(settings, port=args.port)
+        plan = build_dry_run_plan(settings, port=args.port, domain=args.domain)
         if args.json:
             print(json.dumps(plan.to_dict(), indent=2))
         else:
@@ -82,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Note: No live tunnel was opened (--dry-run).")
         return 0
 
-    plan = start_ngrok_tunnel(settings, port=args.port)
+    plan = start_ngrok_tunnel(settings, port=args.port, domain=args.domain)
     if args.json:
         print(json.dumps(plan.to_dict(), indent=2), flush=True)
     else:

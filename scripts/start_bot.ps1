@@ -8,6 +8,8 @@
     .\scripts\start_bot.ps1 -Mode offline
 .EXAMPLE
     .\scripts\start_bot.ps1 -Mode live -WithNgrok
+.EXAMPLE
+    .\scripts\start_bot.ps1 -Mode live -WithNgrok -NgrokDomain your-subdomain.ngrok-free.app
 #>
 [CmdletBinding()]
 param(
@@ -16,6 +18,7 @@ param(
     [int]$Port = 8000,
     [string]$BindHost = "0.0.0.0",
     [switch]$WithNgrok,
+    [string]$NgrokDomain = "",
     [switch]$Reload,
     [switch]$SkipPreflight
 )
@@ -23,6 +26,23 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
+
+$EnvFile = Join-Path $RepoRoot ".env"
+$EnvExampleFile = Join-Path $RepoRoot ".env.example"
+if (-not (Test-Path $EnvFile)) {
+    if (Test-Path $EnvExampleFile) {
+        Copy-Item -Path $EnvExampleFile -Destination $EnvFile
+        Write-Host ""
+        Write-Host "Created a new .env file from .env.example." -ForegroundColor Yellow
+        Write-Host "Please open .env, fill in your Meta WhatsApp, Gemini, and ngrok API keys, and run this script again." -ForegroundColor Yellow
+        Write-Host "Tip: To test locally without API keys, re-run with -Mode offline." -ForegroundColor Cyan
+        exit 0
+    }
+    else {
+        Write-Error "Missing .env and .env.example in $RepoRoot. Cannot bootstrap environment configuration."
+        exit 1
+    }
+}
 
 $VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 $PythonExe = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
@@ -69,8 +89,12 @@ if ($WithNgrok) {
         Write-Warning "-WithNgrok is normally used with -Mode live. Proceeding to launch ngrok tunnel for port $Port."
     }
     $NgrokScript = Join-Path $RepoRoot "scripts\start_ngrok.py"
-    Write-Host "Launching ngrok tunnel helper in a separate PowerShell window..." -ForegroundColor Cyan
-    $NgrokProcess = Start-Process -FilePath $PythonExe -ArgumentList @($NgrokScript, "--port", "$Port") -PassThru
+    $NgrokArgs = @($NgrokScript, "--port", "$Port")
+    if (-not [string]::IsNullOrWhiteSpace($NgrokDomain)) {
+        $NgrokArgs += @("--domain", $NgrokDomain.Trim())
+    }
+    Write-Host "Launching ngrok tunnel helper in a separate window..." -ForegroundColor Cyan
+    $NgrokProcess = Start-Process -FilePath $PythonExe -ArgumentList $NgrokArgs -PassThru
 }
 
 $UvicornArgs = @("-m", "uvicorn", "app.main:app", "--host", $BindHost, "--port", "$Port")

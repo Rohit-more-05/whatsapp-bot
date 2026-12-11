@@ -31,7 +31,7 @@ All components are wired in `app/container.py` and `app/main.py` and verified of
 
 ## 2. Exact Run Instructions for Review (Windows PowerShell)
 
-Run from `D:\Paperclip-Workspace\projects\tek-tranzit-bot`:
+Run from the repository root directory:
 
 ### Full One-Command Offline Acceptance Suite
 

@@ -53,17 +53,30 @@ def build_webhook_callback_url(public_url: str) -> str:
     return f"{cleaned}/webhook"
 
 
-def build_dry_run_plan(settings: Settings, *, port: int | None = None) -> TunnelPlan:
+def build_dry_run_plan(
+    settings: Settings,
+    *,
+    port: int | None = None,
+    domain: str | None = None,
+) -> TunnelPlan:
     """Build a secret-free ngrok startup plan without opening any network tunnel."""
     resolved_port = port if port is not None else settings.port
+    resolved_domain = (
+        domain.strip() if domain is not None else settings.ngrok_domain.strip()
+    )
     local_base = f"http://127.0.0.1:{resolved_port}"
+    planned_callback = (
+        f"https://{resolved_domain}/webhook"
+        if resolved_domain
+        else "https://<your-ngrok-domain>.ngrok-free.app/webhook"
+    )
     return TunnelPlan(
         port=resolved_port,
         local_url=local_base,
         health_url=f"{local_base}/health",
         ready_url=f"{local_base}/ready",
-        public_url=None,
-        webhook_callback_url="https://<your-ngrok-domain>.ngrok-free.app/webhook",
+        public_url=f"https://{resolved_domain}" if resolved_domain else None,
+        webhook_callback_url=planned_callback,
         authtoken_configured=bool(settings.ngrok_authtoken.get_secret_value().strip()),
         dry_run=True,
     )
@@ -79,17 +92,26 @@ def start_ngrok_tunnel(
     settings: Settings,
     *,
     port: int | None = None,
+    domain: str | None = None,
     provider: NgrokProviderProtocol | None = None,
 ) -> TunnelPlan:
     """Start an HTTPS ngrok tunnel to the local FastAPI port and return its callback URL."""
     resolved_port = port if port is not None else settings.port
+    resolved_domain = (
+        domain.strip() if domain is not None else settings.ngrok_domain.strip()
+    )
     ngrok_provider = provider if provider is not None else _load_pyngrok_provider()
 
     token = settings.ngrok_authtoken.get_secret_value().strip()
     if token:
         ngrok_provider.set_auth_token(token)
 
-    tunnel = ngrok_provider.connect(resolved_port, proto="http", bind_tls=True)
+    if resolved_domain:
+        tunnel = ngrok_provider.connect(
+            resolved_port, proto="http", bind_tls=True, domain=resolved_domain
+        )
+    else:
+        tunnel = ngrok_provider.connect(resolved_port, proto="http", bind_tls=True)
     raw_url = str(getattr(tunnel, "public_url", tunnel)).strip()
     if raw_url.startswith("http://"):
         raw_url = "https://" + raw_url.removeprefix("http://")

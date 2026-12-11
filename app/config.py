@@ -42,6 +42,7 @@ class Settings(BaseSettings):
 
     # Local tunneling
     ngrok_authtoken: SecretStr = Field(default=SecretStr(""))
+    ngrok_domain: str = Field(default="")
 
     # Storage & SQLite state
     data_dir: Path = Field(default=Path("data"))
